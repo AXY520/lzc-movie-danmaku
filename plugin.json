@@ -1,0 +1,125 @@
+{
+  "id": "danmaku",
+  "name": "弹幕",
+  "version": "1.3.0",
+  "description": "多协议弹幕匹配、智能平台探测、防过期容灾、存储空间管理与诊断插件，适配 danmu_api、misaka_danmu_server、弹弹play v2、DPlayer v3、DMKU 及自定义模板网关。",
+  "author": "LazyCat",
+  "main": "index.js",
+  "capabilities": [],
+  "ui": {
+    "entry": "ui.mjs",
+    "style": "style.css",
+    "sidebar": [
+      {
+        "id": "library",
+        "label": "弹幕",
+        "icon": "media-subtitle"
+      }
+    ]
+  },
+  "permissions": {
+    "network": ["{setting:serviceUrl}"],
+    "allowPrivateNetwork": true
+  },
+  "settings": [
+    {
+      "key": "apiMode",
+      "label": "接口协议类型",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        { "label": "智能自适应（danmu_api / misaka / 弹弹play v2 / 模板）", "value": "auto" },
+        { "label": "弹弹play OpenAPI v2 兼容服务", "value": "dandan_v2" },
+        { "label": "DPlayer v3 / ArtPlayer 弹幕库", "value": "dplayer" },
+        { "label": "DMKU / 影视站 (?ac=dm) 接口", "value": "dmku" },
+        { "label": "自定义 URL 模板网关（JSON / B站 XML / NDJSON）", "value": "template" }
+      ]
+    },
+    {
+      "key": "serviceUrl",
+      "label": "主弹幕服务地址 / URL 模板",
+      "type": "string",
+      "default": "",
+      "required": true,
+      "placeholder": "https://danmu.example.com/token",
+      "description": "支持带路径 Token 的服务根地址、DPlayer 地址，或含 {title} {tmdbId} {season} {episode} 的 URL 模板"
+    },
+    {
+      "key": "commentResolveMode",
+      "label": "弹幕寻址模式",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        { "label": "智能防过期（有源站视频 URL 时走 extcomment 永久地址，防 ID 过期 404）", "value": "auto" },
+        { "label": "标准剧集 ID（/api/v2/comment/:episodeId）", "value": "episode_id" },
+        { "label": "优先源站 URL 解析（/api/v2/extcomment?url=...）", "value": "ext_url" }
+      ]
+    },
+    {
+      "key": "apiToken",
+      "label": "API Token / 密钥（可选）",
+      "type": "password",
+      "default": "",
+      "placeholder": "Bearer Token 或访问密钥（无则留空）"
+    },
+    {
+      "key": "matchTiming",
+      "label": "自动匹配时机",
+      "type": "select",
+      "default": "on_play",
+      "options": [
+        { "label": "仅在播放时按需匹配（防后台消耗限流配额，推荐）", "value": "on_play" },
+        { "label": "新影片自动后台匹配 + 播放兜底", "value": "background" },
+        { "label": "默认不开启自动匹配（仅手动关联）", "value": "manual" },
+        { "label": "全库定时巡检预匹配 + 播放兜底", "value": "patrol" }
+      ]
+    },
+    {
+      "key": "autoMatchScope",
+      "label": "自动匹配影片范围",
+      "type": "select",
+      "default": "all",
+      "options": [
+        { "label": "全部影片（电影 + 剧集）", "value": "all" },
+        { "label": "仅剧集与番剧（电影不自动匹配弹幕）", "value": "series_only" },
+        { "label": "仅电影", "value": "movie_only" }
+      ]
+    },
+    {
+      "key": "playWaitPolicy",
+      "label": "播放时匹配策略",
+      "type": "select",
+      "default": "wait_4s",
+      "options": [
+        { "label": "尽量首播加载（最多等待 4 秒，超时转后台匹配）", "value": "wait_4s" },
+        { "label": "快速尝试（最多等待 1.5 秒，超时转后台匹配）", "value": "wait_1500ms" },
+        { "label": "零等待直接起播，在播放过程中后台完成匹配", "value": "during_play" }
+      ]
+    },
+    {
+      "key": "preferredPlatform",
+      "label": "首选弹幕平台标识",
+      "type": "string",
+      "default": "auto",
+      "placeholder": "auto（推荐在侧边栏「弹幕 -> 弹幕设置」中智能探测选择）",
+      "description": "填 auto 按服务端源顺序与匹配质量智能择优；可在「弹幕 -> 弹幕设置 -> 选源与过滤」中动态探测当前服务端真实启用的平台列表。"
+    },
+    {
+      "key": "withRelated",
+      "label": "合并第三方关联弹幕（withRelated）",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "chConvert",
+      "label": "繁简转换",
+      "type": "select",
+      "default": "0",
+      "options": [
+        { "label": "不转换（响应最快）", "value": "0" },
+        { "label": "转为简体", "value": "1" },
+        { "label": "转为繁体", "value": "2" }
+      ]
+    }
+  ]
+}
