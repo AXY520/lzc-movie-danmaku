@@ -145,7 +145,7 @@ const DUB_RE = /(?:普通话|国语|粤语|台配|中文配音|中配|译制)/i
 const TITLE_PUNCT_RE = /[\s·•:：,，.。!！?？'’"“”\-_/\\()[\]【】<>《》~～]+/g
 const TEMPLATE_TOKEN_RE = /\{(title|originalTitle|year|season|seasonPad|episode|episodePad|tmdbId|imdbId|mediaId|fileName)\}/
 const TEMPLATE_TOKEN_GLOBAL_RE = /\{(title|originalTitle|year|season|seasonPad|episode|episodePad|tmdbId|imdbId|mediaId|fileName)\}/g
-const SECRET_QUERY_RE = /([?&](?:token|secret|key)=)[^&]+/gi
+const DIAGNOSTIC_ENDPOINT_RE = /\/(api\/config|api\/v2\/(?:search\/(?:anime|episodes)|match|bangumi|comment|extcomment))(?:\/[^/]+)?\/?$/i
 const XML_D_TAG_RE = /<d\b[^>]*>([\s\S]*?)<\/d>/gi
 const TMDB_IMAGE_HOSTS = new Set(["image.tmdb.org", "tmdb.services.lazycat.cloud"])
 const utf8Encoder = new TextEncoder()
@@ -480,6 +480,42 @@ export function resolveApiBase(serviceUrl) {
   return root ? `${root}/api/v2` : ""
 }
 
+function searchSourceKey(settings) {
+  return [
+    detectEffectiveApiMode(settings),
+    resolveServiceRoot(settings.serviceUrl),
+    resolveServiceRoot(settings.fallbackServiceUrl),
+  ].join("\n")
+}
+
+function usesEpisodeIds(binding) {
+  return binding?.kind === "episode" || binding?.kind === "series-summary"
+}
+
+function supportsBindingShift(binding) {
+  return usesEpisodeIds(binding) || binding?.kind === "ext"
+}
+
+function isBindingSourceCurrent(binding, settings) {
+  if (!usesEpisodeIds(binding)) return true
+  const source = resolveServiceRoot(binding.serviceOrigin || settings.serviceUrl)
+  return Boolean(source) && detectEffectiveApiMode(settings) === "dandan_v2" &&
+    [settings.serviceUrl, settings.fallbackServiceUrl].some((url) => resolveServiceRoot(url) === source)
+}
+
+function removeStaleEpisodeBindings(bindings, previousSettings, settings) {
+  for (const [key, binding] of Object.entries(bindings)) {
+    if (!binding || typeof binding !== "object") continue
+    const primaryChanged = !binding.serviceOrigin &&
+      resolveServiceRoot(previousSettings.serviceUrl) !== resolveServiceRoot(settings.serviceUrl)
+    if (usesEpisodeIds(binding) && (primaryChanged || !isBindingSourceCurrent(binding, settings))) {
+      delete bindings[key]
+    } else if (binding.episodes && typeof binding.episodes === "object") {
+      removeStaleEpisodeBindings(binding.episodes, previousSettings, settings)
+    }
+  }
+}
+
 export function normalizeTitle(value) {
   return String(value || "")
     .normalize("NFKC")
@@ -622,6 +658,12 @@ function minScoreForStrictness(strictness) {
   return 55
 }
 
+function canAutoMatchCandidate(candidate, seasonNumber, minScore) {
+  const candidateSeason = Number(candidate.seasonNumber)
+  return candidate.score >= minScore && candidate.episodes.length > 0 &&
+    !(seasonNumber > 0 && candidateSeason > 0 && candidateSeason !== seasonNumber)
+}
+
 export function rankAnimeCandidates(rawList, target = {}, options = {}) {
   const rawPreferred = typeof options === "string" ? options : options.preferredPlatform || "auto"
   const preferredPlatform = rawPreferred === "auto" ? "auto" : normalizePlatformId(rawPreferred) || rawPreferred
@@ -720,9 +762,10 @@ export function rankAnimeCandidates(rawList, target = {}, options = {}) {
   })
 
   scored.sort((a, b) => b.score - a.score)
-  return scored.map((item, idx) => ({
+  const recommended = scored.find((item) => canAutoMatchCandidate(item, targetSeason, minScore))
+  return scored.map((item) => ({
     ...item,
-    recommended: idx === 0 && item.score >= minScore,
+    recommended: item === recommended,
   }))
 }
 
@@ -780,9 +823,8 @@ export function mapSeasonEpisodes(localEpisodes, candidate, options = {}) {
     byEpisodeNumber[epNum] = createEpisodeBinding(candidate, ep, shiftSeconds)
   }
 
-  localEpisodes.forEach((local, index) => {
-    const epNum = Number(local.episodeNumber) || index + 1
-    const matched = byNumber.get(epNum) || (localEpisodes.length === 1 ? pool[0] : null)
+  localEpisodes.forEach((local) => {
+    const matched = byNumber.get(Number(local.episodeNumber))
     if (!matched) return
     byMediaId[String(local.id)] = createEpisodeBinding(candidate, matched, shiftSeconds)
   })
@@ -843,7 +885,7 @@ function inferFormat(rawUrl, hint = "auto") {
 }
 
 export function buildDanmakuTarget(binding, settings = {}, mediaContext = {}) {
-  if (!binding || binding.disabled) return null
+  if (!binding || binding.disabled || !isBindingSourceCurrent(binding, settings)) return null
 
   if (binding.kind === "direct") {
     const valid = validateHttpUrl(binding.url)
@@ -938,11 +980,11 @@ export function parsePlaylistHint(item) {
   }
 
   const source = `${rawName} ${fileName}`
-  let seasonNumber = 0
+  let seasonNumber = Number(item?.seasonNumber) || 0
   let episodeNumber = Number(item?.episodeNumber) || 0
   const seMatch = /\bS(\d{1,2})\s*E(\d{1,4})\b/i.exec(source)
   if (seMatch) {
-    seasonNumber = Number(seMatch[1])
+    if (!seasonNumber) seasonNumber = Number(seMatch[1])
     if (!episodeNumber) episodeNumber = Number(seMatch[2])
   } else {
     const epMatch = /(?:第\s*(\d{1,4})\s*[集话話期]|\bEP?\s*(\d{1,4})\b)/i.exec(source)
@@ -962,7 +1004,7 @@ export function parsePlaylistHint(item) {
     title: cleanName || rawName || fileName,
     fileName: rawFileName || fileName,
     durationSeconds: Number(item?.duration) || 0,
-    seasonNumber: seasonNumber || 1,
+    seasonNumber,
     episodeNumber,
   }
 }
@@ -1125,7 +1167,7 @@ async function searchSingleV2Endpoint(serviceUrl, settings, keyword, options = {
   const duration = Math.max(0, Math.floor(Number(options.durationSeconds || options.target?.durationSeconds) || 0))
   const strategy = options.searchStrategy || settings.searchStrategy || "auto"
   const collected = []
-  const originTag = serviceUrl !== settings.serviceUrl ? serviceUrl : ""
+  const originTag = serviceUrl !== settings.serviceUrl ? resolveServiceRoot(serviceUrl) : ""
 
   const tryFileMatch = async () => {
     if (!fileName) return []
@@ -1409,6 +1451,19 @@ function emptyServerProfile() {
   }
 }
 
+function diagnosticUrl(rawUrl) {
+  const url = validateHttpUrl(rawUrl)
+  if (!url) return ""
+  const endpoint = DIAGNOSTIC_ENDPOINT_RE.exec(url.pathname)?.[1] || ""
+  return endpoint ? `${url.origin}/${endpoint.toLowerCase()}` : url.origin
+}
+
+function diagnosticMessage(entry) {
+  if (entry.ok) return "OK"
+  if (entry.status) return `HTTP ${Number(entry.status) || 0}`
+  return String(entry.message || "").startsWith("请求超时") ? "请求超时" : "网络异常"
+}
+
 function loadPersisted() {
   const empty = {
     settings: { ...DEFAULT_SETTINGS },
@@ -1419,9 +1474,11 @@ function loadPersisted() {
     negativeCache: {},
     candidateCache: {},
     recentLogs: [],
+    patrolOffset: 0,
   }
   try {
-    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY)
+    const currentRaw = localStorage.getItem(STORAGE_KEY)
+    const raw = currentRaw || localStorage.getItem(LEGACY_STORAGE_KEY)
     if (!raw) return empty
     const parsed = JSON.parse(raw)
     const legacyAuto = parsed?.settings?.autoMatch
@@ -1434,6 +1491,20 @@ function loadPersisted() {
       ...(legacyAuto === false && !parsed?.settings?.matchTiming ? { matchTiming: "manual" } : {}),
     }
     const rawProfile = parsed?.serverProfile && typeof parsed.serverProfile === "object" ? parsed.serverProfile : {}
+    const recentLogs = Array.isArray(parsed?.recentLogs)
+      ? parsed.recentLogs.filter((entry) => entry && typeof entry === "object").slice(0, 15).map((entry) => ({
+          ...entry,
+          url: diagnosticUrl(entry.url),
+          message: diagnosticMessage(entry),
+        }))
+      : []
+    if (Array.isArray(parsed?.recentLogs) && JSON.stringify(parsed.recentLogs) !== JSON.stringify(recentLogs)) {
+      try {
+        localStorage.setItem(currentRaw ? STORAGE_KEY : LEGACY_STORAGE_KEY, JSON.stringify({ ...parsed, recentLogs }))
+      } catch {
+        // The sanitized logs remain available in memory.
+      }
+    }
     return {
       settings: migratedSettings,
       serverProfile: {
@@ -1446,7 +1517,8 @@ function loadPersisted() {
       mutedMedia: parsed?.mutedMedia && typeof parsed.mutedMedia === "object" ? parsed.mutedMedia : {},
       negativeCache: parsed?.negativeCache && typeof parsed.negativeCache === "object" ? parsed.negativeCache : {},
       candidateCache: parsed?.candidateCache && typeof parsed.candidateCache === "object" ? parsed.candidateCache : {},
-      recentLogs: Array.isArray(parsed?.recentLogs) ? parsed.recentLogs.slice(0, 15) : [],
+      recentLogs,
+      patrolOffset: Number.isSafeInteger(parsed?.patrolOffset) && parsed.patrolOffset > 0 ? parsed.patrolOffset : 0,
     }
   } catch {
     return empty
@@ -1536,6 +1608,7 @@ export function register(host) {
     negativeCache: persisted.negativeCache,
     candidateCache: persisted.candidateCache,
     recentLogs: persisted.recentLogs,
+    patrolOffset: persisted.patrolOffset,
     rateLimitedUntil: 0,
     storageRevision: 0,
     canManagePlugin: false,
@@ -1545,6 +1618,9 @@ export function register(host) {
   })
 
   let disposed = false
+  let settingsRevision = 0
+  let searchSourceRevision = 0
+  let activeWarmPass = false
   let lastBgRequestAt = 0
   let closeActiveSelect = null
   let rateLimitClearTimer = null
@@ -1767,7 +1843,6 @@ export function register(host) {
         }
       }, RATE_LIMIT_COOLDOWN_MS + 50)
     }
-    const cleanUrl = String(entry.url || "").replace(SECRET_QUERY_RE, "$1***")
     const now = new Date()
     const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`
     state.recentLogs = [
@@ -1777,8 +1852,8 @@ export function register(host) {
         ok: Boolean(entry.ok),
         status: entry.status || 0,
         durationMs: entry.durationMs || 0,
-        message: entry.message || "",
-        url: cleanUrl,
+        message: diagnosticMessage(entry),
+        url: diagnosticUrl(entry.url),
       },
       ...state.recentLogs.slice(0, 14),
     ]
@@ -1924,6 +1999,7 @@ export function register(host) {
           negativeCache: state.negativeCache,
           candidateCache: state.candidateCache,
           recentLogs: state.recentLogs.slice(0, 12),
+          patrolOffset: state.patrolOffset,
         })
       )
     } catch {
@@ -1999,7 +2075,26 @@ export function register(host) {
     return null
   }
 
+  function applySettings(next) {
+    const previous = { ...state.settings }
+    settingsRevision += 1
+    Object.assign(state.settings, next)
+    if (searchSourceKey(previous) === searchSourceKey(state.settings)) return
+
+    searchSourceRevision += 1
+    state.patrolOffset = 0
+    state.candidateCache = {}
+    state.negativeCache = {}
+    clearRateLimitCooldown()
+    removeStaleEpisodeBindings(state.mediaBindings, previous, state.settings)
+    removeStaleEpisodeBindings(state.seriesSeasons, previous, state.settings)
+    if (resolveServiceRoot(state.settings.serviceUrl) !== state.serverProfile.serviceRoot) {
+      state.serverProfile = emptyServerProfile()
+    }
+  }
+
   async function syncHostPluginSettings() {
+    const revision = settingsRevision
     try {
       const resp = await host.api.get("/plugins", { signal: lifecycleAbort.signal })
       const catalog = resp?.data
@@ -2007,7 +2102,8 @@ export function register(host) {
       const entry = Array.isArray(catalog?.plugins)
         ? catalog.plugins.find((p) => p?.id === PLUGIN_ID)
         : null
-      if (entry?.settings) {
+      if (entry?.settings && revision === settingsRevision) {
+        const next = {}
         for (const key of [
           "apiMode",
           "serviceUrl",
@@ -2021,15 +2117,16 @@ export function register(host) {
         ]) {
           const val = entry.settings[key]
           if (typeof val === "string" && (key === "apiToken" || val.trim())) {
-            state.settings[key] =
+            next[key] =
               key === "preferredPlatform" && val.trim() !== "auto"
                 ? normalizePlatformId(val) || val.trim()
                 : val.trim()
           }
         }
         if (typeof entry.settings.withRelated === "boolean") {
-          state.settings.withRelated = entry.settings.withRelated
+          next.withRelated = entry.settings.withRelated
         }
+        applySettings(next)
         saveState()
       }
     } catch {
@@ -2087,36 +2184,51 @@ export function register(host) {
     return groups
   }
 
-  function applyCandidateToMedia(media, candidate, seasonGroup = null, shiftSeconds = 0) {
-    const idKey = String(media.id)
-    delete state.mutedMedia[idKey]
-    mergeDiscoveredPlatforms([candidate])
+  function applyCandidateToMedia(media, candidate, seasonGroup = null, shiftSeconds = 0, automatic = false) {
+    const idKey = String(media.id || "")
+    if (automatic && idKey && state.mutedMedia[idKey]) return false
     if (media.itemType === "Series" && seasonGroup) {
       const mapped = mapSeasonEpisodes(seasonGroup.episodes, candidate, {
         excludeExtras: state.settings.excludeExtras,
         shiftSeconds,
       })
-      Object.assign(state.mediaBindings, mapped.byMediaId)
-      const boundCount = Object.keys(mapped.byMediaId).length
-      for (const ep of seasonGroup.episodes) delete state.mutedMedia[String(ep.id)]
+      if (!Object.keys(mapped.byMediaId).length) return false
+      const episodesByNumber = seasonGroup.onlyListedEpisodes
+        ? Object.fromEntries(seasonGroup.episodes.flatMap((ep) => {
+            const binding = mapped.byMediaId[String(ep.id)]
+            return binding ? [[ep.episodeNumber, binding]] : []
+          }))
+        : mapped.byEpisodeNumber
+      const mainKey = seriesKey(media.title, seasonGroup.seasonNumber)
+      const mainSeason = state.seriesSeasons[mainKey]
+      const existingEpisodes = !mainSeason?.seriesId || !idKey || mainSeason.seriesId === idKey
+        ? mainSeason?.episodes
+        : null
+      for (const ep of seasonGroup.episodes) {
+        const epId = String(ep.id)
+        if (automatic && (state.mutedMedia[epId] || state.mediaBindings[epId])) continue
+        if (!automatic) delete state.mutedMedia[epId]
+        const binding = (automatic && existingEpisodes?.[ep.episodeNumber]) || mapped.byMediaId[epId]
+        if (binding) state.mediaBindings[epId] = binding
+      }
+      const boundCount = seasonGroup.episodes.filter((ep) => Boolean(state.mediaBindings[String(ep.id)])).length
+      const summary = createSeriesSummaryBinding(candidate, boundCount, seasonGroup.episodes.length, shiftSeconds)
       for (const titleVariant of [media.title, media.originalTitle]) {
         const sKey = seriesKey(titleVariant, seasonGroup.seasonNumber)
-        if (sKey) {
-          state.seriesSeasons[sKey] = {
-            seriesId: idKey,
-            seasonNumber: seasonGroup.seasonNumber,
-            ...createSeriesSummaryBinding(candidate, boundCount, seasonGroup.episodes.length, shiftSeconds),
-            episodes: mapped.byEpisodeNumber,
-          }
+        if (!sKey) continue
+        const existing = state.seriesSeasons[sKey]
+        if (automatic && existing?.seriesId && idKey && existing.seriesId !== idKey) continue
+        state.seriesSeasons[sKey] = {
+          ...summary,
+          ...(automatic ? existing : {}),
+          ...(idKey ? { seriesId: idKey } : {}),
+          seasonNumber: seasonGroup.seasonNumber,
+          episodes: { ...episodesByNumber, ...(automatic ? existing?.episodes : {}) },
         }
       }
-      state.mediaBindings[idKey] = createSeriesSummaryBinding(
-        candidate,
-        boundCount,
-        seasonGroup.episodes.length,
-        shiftSeconds
-      )
+      if (idKey && (!automatic || !state.mediaBindings[idKey])) state.mediaBindings[idKey] = summary
     } else {
+      if (!idKey || (automatic && state.mediaBindings[idKey])) return false
       const pool = state.settings.excludeExtras
         ? candidate.episodes.filter((e) => !e.isExtra)
         : candidate.episodes
@@ -2124,6 +2236,8 @@ export function register(host) {
       if (!firstEp) return false
       state.mediaBindings[idKey] = createEpisodeBinding(candidate, firstEp, shiftSeconds)
     }
+    if (!automatic) delete state.mutedMedia[idKey]
+    mergeDiscoveredPlatforms([candidate])
     saveState()
     return true
   }
@@ -2145,12 +2259,17 @@ export function register(host) {
     if (!isBatch && isNegativeCoolingDown(idKey)) return false
     if (!resolveApiBase(state.settings.serviceUrl)) return false
 
-    if (inflightMatches.has(idKey)) return inflightMatches.get(idKey)
-    const minScore = minScoreForStrictness(state.settings.strictness)
+    const revision = searchSourceRevision
+    const lockKey = `${revision}:${idKey}`
+    if (inflightMatches.has(lockKey)) return inflightMatches.get(lockKey)
+    const settings = { ...state.settings }
+    const minScore = minScoreForStrictness(settings.strictness)
+    const isCurrent = () => !disposed && revision === searchSourceRevision
+    const onLog = (entry) => { if (isCurrent()) recordDiagnosticLog(entry) }
 
     const job = (async () => {
       try {
-        if (!(await paceBackgroundRequest())) return false
+        if (!(await paceBackgroundRequest()) || !isCurrent()) return false
         const title = String(media.title || media.originalTitle || "").trim()
         if (!title) return false
         const platformOrder = activePlatformOrderIds()
@@ -2158,15 +2277,15 @@ export function register(host) {
           const groups = await loadSeriesStructure(media)
           let matchedAny = false
           for (const group of groups) {
+            if (!isCurrent()) return matchedAny
             if (group.seasonNumber <= 0) continue
             const q = groups.length > 1 && group.seasonNumber > 1 ? `${title} 第${group.seasonNumber}季` : title
             const cached = readValidCandidateCache(media.id, group.seasonNumber)
             const list = cached?.candidates?.length
               ? cached.candidates
-              : await searchDanmuCandidates(state.settings, q, {
+              : await searchDanmuCandidates(settings, q, {
                   signal: lifecycleAbort.signal,
-                  onLog: recordDiagnosticLog,
-                  onPlatformsDiscovered: (cands) => mergeDiscoveredPlatforms(cands),
+                  onLog,
                   platformOrder,
                   fileName: fileBaseName(group.episodes[0]?.path),
                   durationSeconds: group.episodes[0]?.durationSeconds,
@@ -2179,9 +2298,10 @@ export function register(host) {
                     episodeCount: group.episodes.length,
                   },
                 })
+            if (!isCurrent()) return matchedAny
             if (!cached?.candidates?.length) storeCandidateCache(media.id, group.seasonNumber, q, list)
-            if (list[0] && list[0].score >= minScore) {
-              applyCandidateToMedia(media, list[0], group)
+            const best = list.find((candidate) => canAutoMatchCandidate(candidate, group.seasonNumber, minScore))
+            if (best && applyCandidateToMedia(media, best, group, 0, true)) {
               matchedAny = true
             }
           }
@@ -2195,10 +2315,9 @@ export function register(host) {
         const cached = readValidCandidateCache(media.id, 1)
         const list = cached?.candidates?.length
           ? cached.candidates
-          : await searchDanmuCandidates(state.settings, title, {
+          : await searchDanmuCandidates(settings, title, {
               signal: lifecycleAbort.signal,
-              onLog: recordDiagnosticLog,
-              onPlatformsDiscovered: (cands) => mergeDiscoveredPlatforms(cands),
+              onLog,
               platformOrder,
               fileName: fileBaseName(media.path),
               durationSeconds: media.durationSeconds,
@@ -2210,8 +2329,10 @@ export function register(host) {
                 episodeCount: 1,
               },
             })
+        if (!isCurrent()) return false
         if (!cached?.candidates?.length) storeCandidateCache(media.id, 1, title, list)
-        if (list[0] && list[0].score >= minScore && applyCandidateToMedia(media, list[0])) {
+        const best = list.find((candidate) => canAutoMatchCandidate(candidate, 0, minScore))
+        if (best && applyCandidateToMedia(media, best, null, 0, true)) {
           return true
         }
         if (Date.now() >= state.rateLimitedUntil) {
@@ -2222,108 +2343,109 @@ export function register(host) {
       } catch {
         return false
       } finally {
-        inflightMatches.delete(idKey)
+        inflightMatches.delete(lockKey)
       }
     })()
 
-    inflightMatches.set(idKey, job)
+    inflightMatches.set(lockKey, job)
     return job
   }
 
-  async function matchPlaylistContextInBackground(activeDetail, activeHint, playlistItems) {
-    const mode = detectEffectiveApiMode(state.settings)
-    if (disposed || mode !== "dandan_v2" || !resolveApiBase(state.settings.serviceUrl)) return null
+  async function loadPlaybackEpisodeDetails(activeDetail, playlistItems) {
+    const seasonId = Number(activeDetail?.seasonId)
+    if (!seasonId || playlistItems.every((item) => mediaDetailMemo.has(Number(item.id)))) return
+    try {
+      const response = await host.api.get("/media/related", {
+        params: { parentMediaId: seasonId },
+        signal: lifecycleAbort.signal,
+      })
+      if (disposed) return
+      const members = response?.data?.items
+      if (Array.isArray(members)) {
+        for (const member of members) {
+          if (member?.itemType === "Episode") mediaDetailMemo.set(Number(member.id), member)
+        }
+      }
+    } catch {
+      // The active episode can still be matched with its own metadata.
+    }
+  }
 
-    const isEpisode = activeDetail?.itemType === "Episode" || activeHint.episodeNumber > 0
-    if (!isScopeAllowed(isEpisode ? "Episode" : "Movie")) return null
-
-    const seriesTitle = String(
-      activeDetail?.seriesTitle || activeDetail?.title || activeHint.title || ""
-    ).trim()
-    if (!seriesTitle) return null
-
-    const seasonNumber = Number(activeDetail?.seasonNumber) || activeHint.seasonNumber || 1
-    const lockKey = `play:${seriesKey(seriesTitle, seasonNumber)}:${activeHint.mediaId}`
+  async function matchPlaylistContextInBackground(activeItem, playlistItems) {
+    const revision = searchSourceRevision
+    const settings = { ...state.settings }
+    const activeHint = parsePlaylistHint(activeItem)
+    const lockKey = `play:${revision}:${activeHint.mediaId || activeItem.file || activeHint.title}`
     if (inflightMatches.has(lockKey)) return inflightMatches.get(lockKey)
+    const isCurrent = () => !disposed && revision === searchSourceRevision
 
     const job = (async () => {
       try {
+        const activeDetail = await getMediaDetailCached(activeHint.mediaId)
+        if (!isCurrent()) return
+        const active = resolveBindingSync(activeItem, activeDetail)
+        if (active.muted || active.binding) return
+        const isEpisode = activeDetail?.itemType === "Episode" || activeHint.episodeNumber > 0
+        if (!isScopeAllowed(isEpisode ? "Episode" : "Movie")) return
+        const title = String(activeDetail?.seriesTitle || activeDetail?.title || activeHint.title).trim()
+        if (!title) return
+        const knownSeason = Number(activeDetail?.seasonNumber) || activeHint.seasonNumber
+        const seasonNumber = isEpisode ? active.context.seasonNumber : 0
+        const itemsToMap = settings.prefetchSeasonOnPlay ? playlistItems : [activeItem]
+        const details = isEpisode ? loadPlaybackEpisodeDetails(activeDetail, itemsToMap) : null
         const ownerId = activeDetail?.seriesId || activeDetail?.id || activeHint.mediaId
-        const q = seasonNumber > 1 && !seriesTitle.includes(`第${seasonNumber}季`)
-          ? `${seriesTitle} 第${seasonNumber}季`
-          : seriesTitle
+        const q = seasonNumber > 1 && !title.includes(`第${seasonNumber}季`)
+          ? `${title} 第${seasonNumber}季`
+          : title
         const cached = ownerId ? readValidCandidateCache(ownerId, seasonNumber) : null
         const list = cached?.candidates?.length
           ? cached.candidates
-          : await searchDanmuCandidates(state.settings, q, {
+          : await searchDanmuCandidates(settings, q, {
               signal: lifecycleAbort.signal,
-              onLog: recordDiagnosticLog,
-              onPlatformsDiscovered: (cands) => mergeDiscoveredPlatforms(cands),
+              onLog(entry) { if (isCurrent()) recordDiagnosticLog(entry) },
               platformOrder: activePlatformOrderIds(),
               fileName: fileBaseName(activeDetail?.path) || activeHint.fileName,
               durationSeconds: activeDetail?.durationSeconds || activeHint.durationSeconds,
               target: {
-                title: seriesTitle,
+                title,
                 originalTitle: activeDetail?.originalTitle || "",
                 year: extractYear(activeDetail),
                 itemType: isEpisode ? "Series" : "Movie",
-                seasonNumber,
+                seasonNumber: knownSeason,
                 episodeCount: isEpisode ? Math.max(playlistItems.length, 1) : 1,
               },
             })
-        const minScore = minScoreForStrictness(state.settings.strictness)
+        if (!isCurrent()) return
+        const minScore = minScoreForStrictness(settings.strictness)
         if (ownerId && !cached?.candidates?.length) storeCandidateCache(ownerId, seasonNumber, q, list)
 
-        const best = list[0]
-        if (!best || best.score < minScore) return null
-        mergeDiscoveredPlatforms([best])
+        const best = list.find((candidate) => canAutoMatchCandidate(candidate, knownSeason, minScore))
+        if (!best) return
 
         if (isEpisode) {
-          const itemsToMap = state.settings.prefetchSeasonOnPlay !== false
-            ? playlistItems
-            : [playlistItems[0]].filter(Boolean)
-          const localEps = itemsToMap.map((pItem, idx) => {
+          await details
+          if (!isCurrent() || state.mutedMedia[activeHint.mediaId]) return
+          const episodes = itemsToMap.flatMap((pItem) => {
+            if (!pItem.id) return []
             const pHint = parsePlaylistHint(pItem)
             const memo = mediaDetailMemo.get(Number(pItem?.id))
-            return {
-              id: pItem?.id || idx,
-              episodeNumber: Number(memo?.episodeNumber) || pHint.episodeNumber || idx + 1,
-            }
+            const sameSeason = activeDetail?.seasonId && Number(memo?.seasonId) === Number(activeDetail.seasonId)
+            const sameSeries = activeDetail?.seriesId && Number(memo?.seriesId) === Number(activeDetail.seriesId) &&
+              Number(memo?.seasonNumber) === seasonNumber
+            const matchingHint = !memo && pHint.seasonNumber === seasonNumber && normalizeTitle(pHint.title) === normalizeTitle(title)
+            if (pItem !== activeItem && !sameSeason && !sameSeries && !matchingHint) return []
+            return [{ id: pItem.id, episodeNumber: Number(memo?.episodeNumber) || pHint.episodeNumber }]
           })
-          const mapped = mapSeasonEpisodes(localEps, best, {
-            excludeExtras: state.settings.excludeExtras,
-          })
-          Object.assign(state.mediaBindings, mapped.byMediaId)
-          const boundCount = Object.keys(mapped.byMediaId).length
-          const summary = createSeriesSummaryBinding(best, boundCount, playlistItems.length)
-          const sKey = seriesKey(seriesTitle, seasonNumber)
-          if (sKey) {
-            state.seriesSeasons[sKey] = {
-              ...(activeDetail?.seriesId ? { seriesId: String(activeDetail.seriesId) } : {}),
-              seasonNumber,
-              ...summary,
-              episodes: mapped.byEpisodeNumber,
-            }
-          }
-          if (activeDetail?.seriesId) {
-            state.mediaBindings[String(activeDetail.seriesId)] = summary
-          }
-          saveState()
-          return true
+          applyCandidateToMedia({ id: activeDetail?.seriesId, title, itemType: "Series" }, best, {
+            seasonNumber,
+            episodes,
+            onlyListedEpisodes: !settings.prefetchSeasonOnPlay,
+          }, 0, true)
+        } else {
+          applyCandidateToMedia({ id: activeHint.mediaId, itemType: "Movie" }, best, null, 0, true)
         }
-
-        const pool = state.settings.excludeExtras
-          ? best.episodes.filter((e) => !e.isExtra)
-          : best.episodes
-        const firstEp = pool[0] || best.episodes[0]
-        if (!firstEp) return null
-        if (activeHint.mediaId) {
-          state.mediaBindings[activeHint.mediaId] = createEpisodeBinding(best, firstEp)
-          saveState()
-        }
-        return true
       } catch {
-        return null
+        // A failed match leaves playback unchanged.
       } finally {
         inflightMatches.delete(lockKey)
       }
@@ -2333,7 +2455,7 @@ export function register(host) {
     return job
   }
 
-  function resolveBindingSync(item, indexInPlaylist, detail = null) {
+  function resolveBindingSync(item, detail = null) {
     const idKey = String(item?.id ?? "").trim()
     if (idKey && state.mutedMedia[idKey]) return { muted: true, binding: null }
     if (detail?.seriesId && state.mutedMedia[String(detail.seriesId)]) {
@@ -2341,24 +2463,25 @@ export function register(host) {
     }
 
     const hint = parsePlaylistHint(item)
-    const ctx = mediaContextFromDetail(detail, {
-      ...hint,
-      episodeNumber: hint.episodeNumber || (detail?.itemType === "Episode" ? indexInPlaylist + 1 : 0),
-    })
+    const ctx = mediaContextFromDetail(detail, hint)
 
     if (idKey && state.mediaBindings[idKey] && state.mediaBindings[idKey].kind !== "series-summary") {
-      return { muted: false, binding: state.mediaBindings[idKey], context: ctx, hint }
+      return { muted: false, binding: state.mediaBindings[idKey], context: ctx }
     }
 
     const titleForSeason = detail?.seriesTitle || hint.title
-    const sKey = seriesKey(titleForSeason, ctx.seasonNumber)
-    const seasonRecord = sKey ? state.seriesSeasons[sKey] : null
+    const seasonIsKnown = Number(detail?.seasonNumber) > 0 || hint.seasonNumber > 0
+    const sKey = ctx.episodeNumber > 0 && seasonIsKnown ? seriesKey(titleForSeason, ctx.seasonNumber) : ""
+    let seasonRecord = sKey ? state.seriesSeasons[sKey] : null
+    if (seasonRecord?.seriesId && detail?.seriesId && seasonRecord.seriesId !== String(detail.seriesId)) {
+      seasonRecord = null
+    }
     if (seasonRecord?.seriesId && state.mutedMedia[seasonRecord.seriesId]) {
       return { muted: true, binding: null }
     }
-    const epNum = ctx.episodeNumber || indexInPlaylist + 1
+    const epNum = ctx.episodeNumber
     if (seasonRecord?.episodes && epNum > 0 && seasonRecord.episodes[epNum]) {
-      return { muted: false, binding: seasonRecord.episodes[epNum], context: ctx, hint }
+      return { muted: false, binding: seasonRecord.episodes[epNum], context: ctx }
     }
 
     const mode = detectEffectiveApiMode(state.settings)
@@ -2369,7 +2492,6 @@ export function register(host) {
           muted: false,
           binding: { kind: "pool", protocol: mode, poolId: buildPoolId(ctx) },
           context: ctx,
-          hint,
         }
       }
       if (mode === "template") {
@@ -2377,12 +2499,11 @@ export function register(host) {
           muted: false,
           binding: { kind: "template", template: state.settings.serviceUrl },
           context: ctx,
-          hint,
         }
       }
     }
 
-    return { muted: false, binding: null, context: ctx, hint }
+    return { muted: false, binding: null, context: ctx }
   }
 
   function waitBudgetForPolicy(policy) {
@@ -2393,59 +2514,34 @@ export function register(host) {
 
   async function beforePlay({ playlist, signal }) {
     const items = Array.isArray(playlist?.items) ? playlist.items : []
-    if (!items.length || !validateHttpUrl(state.settings.serviceUrl)) return
+    if (!items.length || signal?.aborted) return
 
-    const activeIdx = Math.min(Math.max(0, Number(playlist.index) || 0), items.length - 1)
-    let resolved = items.map((it, idx) =>
-      resolveBindingSync(it, idx, mediaDetailMemo.get(Number(it?.id)) || null)
-    )
-
-    let activeDetail = mediaDetailMemo.get(Number(items[activeIdx]?.id)) || null
-    if (!resolved[activeIdx]?.binding && !resolved[activeIdx]?.muted && items[activeIdx]?.id) {
-      activeDetail = await Promise.race([
-        getMediaDetailCached(items[activeIdx].id),
-        new Promise((r) => {
-          if (signal?.aborted) r(null)
-          else signal?.addEventListener("abort", () => r(null), { once: true })
-        }),
-      ])
-      if (activeDetail) {
-        resolved = items.map((it, idx) =>
-          resolveBindingSync(it, idx, idx === activeIdx ? activeDetail : mediaDetailMemo.get(Number(it?.id)) || activeDetail)
-        )
-      }
-    }
-
-    const activeSlot = resolved[activeIdx]
-    const allowOnPlayMatch = state.settings.matchTiming !== "manual"
-    if (
-      activeSlot &&
-      !activeSlot.muted &&
-      !activeSlot.binding &&
-      allowOnPlayMatch &&
-      detectEffectiveApiMode(state.settings) === "dandan_v2"
-    ) {
-      const bgJob = matchPlaylistContextInBackground(activeDetail, activeSlot.hint, items)
+    const activeIdx = Math.min(Math.max(0, Math.trunc(Number(playlist.index) || 0)), items.length - 1)
+    const activeItem = items[activeIdx]
+    const resolveItems = () => items.map((item) => resolveBindingSync(item, mediaDetailMemo.get(Number(item?.id))))
+    let resolved = resolveItems()
+    const active = resolved[activeIdx]
+    if (activeItem && !active.muted && !active.binding && resolveApiBase(state.settings.serviceUrl)) {
+      const autoMatch = state.settings.matchTiming !== "manual" &&
+        detectEffectiveApiMode(state.settings) === "dandan_v2"
+      const bgJob = autoMatch
+        ? matchPlaylistContextInBackground(activeItem, items)
+        : getMediaDetailCached(activeItem.id)
       const waitMs = waitBudgetForPolicy(state.settings.playWaitPolicy)
-      if (waitMs > 0 && !signal?.aborted) {
+      if (waitMs > 0) {
         let waitTimer
+        let cancelWait
         const waitLimit = new Promise((resolve) => {
-          waitTimer = setTimeout(() => resolve(false), waitMs)
-          signal?.addEventListener("abort", () => resolve(false), { once: true })
+          cancelWait = () => resolve()
+          waitTimer = setTimeout(cancelWait, waitMs)
+          signal?.addEventListener("abort", cancelWait, { once: true })
         })
         try {
-          const hit = await Promise.race([bgJob, waitLimit])
-          if (hit) {
-            resolved = items.map((it, idx) =>
-              resolveBindingSync(
-                it,
-                idx,
-                idx === activeIdx ? activeDetail : mediaDetailMemo.get(Number(it?.id)) || activeDetail
-              )
-            )
-          }
+          await Promise.race([bgJob, waitLimit])
+          resolved = resolveItems()
         } finally {
           clearTimeout(waitTimer)
+          signal?.removeEventListener("abort", cancelWait)
         }
       }
     }
@@ -2463,7 +2559,7 @@ export function register(host) {
 
   async function runBackgroundWarmPass(maxColdItems = 3) {
     if (
-      disposed ||
+      disposed || activeWarmPass ||
       Date.now() < state.rateLimitedUntil ||
       !["background", "patrol"].includes(state.settings.matchTiming) ||
       detectEffectiveApiMode(state.settings) !== "dandan_v2" ||
@@ -2471,16 +2567,22 @@ export function register(host) {
     ) {
       return
     }
+    const patrol = state.settings.matchTiming === "patrol"
+    const revision = searchSourceRevision
+    const offset = patrol ? state.patrolOffset : 0
+    const limit = patrol ? 28 : 12
+    let scanned = 0
+    activeWarmPass = true
     try {
-      const limit = state.settings.matchTiming === "patrol" ? 28 : 12
       const resp = await host.api.get("/media", {
-        params: { category: "all", sort: "createdAtDesc", offset: 0, limit },
+        params: { category: "all", sort: "createdAtDesc", offset, limit },
         signal: lifecycleAbort.signal,
       })
       const list = Array.isArray(resp?.data?.items) ? resp.data.items : []
       let budget = maxColdItems
       for (const item of list) {
-        if (disposed || budget <= 0 || Date.now() < state.rateLimitedUntil) break
+        if (disposed || revision !== searchSourceRevision || budget <= 0 || Date.now() < state.rateLimitedUntil) break
+        scanned += 1
         if (item.itemType !== "Movie" && item.itemType !== "Series") continue
         if (!isScopeAllowed(item.itemType)) continue
         const key = String(item.id)
@@ -2488,8 +2590,17 @@ export function register(host) {
         budget -= 1
         await autoMatchMediaItem(item)
       }
+      if (patrol && revision === searchSourceRevision) {
+        const nextOffset = scanned === list.length && list.length < limit ? 0 : offset + scanned
+        if (nextOffset !== state.patrolOffset) {
+          state.patrolOffset = nextOffset
+          saveState()
+        }
+      }
     } catch {
       // Quietly skip background pass when offline.
+    } finally {
+      activeWarmPass = false
     }
   }
 
@@ -2641,6 +2752,7 @@ export function register(host) {
         fromCache: false,
         error: "",
         candidates: [],
+        candidateRevision: -1,
         platformFilter: "all",
         previewMap: {},
         previewLoadingId: "",
@@ -3059,18 +3171,6 @@ export function register(host) {
             cacheTtlHours: Number(cfg.cacheTtlHours) || 0,
             negativeTtlHours: Number(cfg.negativeTtlHours) || 0,
           }
-          const urlChanged = next.serviceUrl !== state.settings.serviceUrl || next.apiMode !== state.settings.apiMode
-          Object.assign(state.settings, next)
-          state.negativeCache = {}
-          clearRateLimitCooldown()
-          if (urlChanged) {
-            state.candidateCache = {}
-            if (resolveServiceRoot(next.serviceUrl) !== state.serverProfile.serviceRoot) {
-              state.serverProfile = emptyServerProfile()
-              void refreshServerPlatforms(state.settings, { allowSearchFallback: false, quiet: true })
-            }
-          }
-          saveState()
           if (state.canManagePlugin) {
             await host.api.put(`/plugins/${PLUGIN_ID}/settings`, {
               settings: {
@@ -3087,6 +3187,13 @@ export function register(host) {
               },
             })
           }
+          applySettings(next)
+          state.negativeCache = {}
+          clearRateLimitCooldown()
+          if (!state.serverProfile.probedAt) {
+            void refreshServerPlatforms(state.settings, { allowSearchFallback: false, quiet: true })
+          }
+          saveState()
           settingsDialog.value?.close?.()
           host.utils.toast.success("弹幕设置已保存")
         } catch (err) {
@@ -3174,6 +3281,8 @@ export function register(host) {
           if (parsed.mutedMedia && typeof parsed.mutedMedia === "object") {
             Object.assign(state.mutedMedia, parsed.mutedMedia)
           }
+          removeStaleEpisodeBindings(state.mediaBindings, state.settings, state.settings)
+          removeStaleEpisodeBindings(state.seriesSeasons, state.settings, state.settings)
           harvestPlatformsFromLocalRecords()
           saveState()
           host.utils.toast.success("弹幕绑定备份导入成功")
@@ -3218,6 +3327,7 @@ export function register(host) {
 
         if (cached?.candidates?.length) {
           ws.candidates = cached.candidates
+          ws.candidateRevision = searchSourceRevision
           ws.query = cached.query || ws.query
           ws.fromCache = true
           mergeDiscoveredPlatforms(cached.candidates)
@@ -3247,11 +3357,11 @@ export function register(host) {
         ws.fromCache = false
         ws.error = ""
         ws.previewMap = {}
+        const revision = searchSourceRevision
         try {
           const firstEp = season?.episodes?.[0]
           const results = await searchDanmuCandidates(state.settings, ws.query, {
-            onLog: recordDiagnosticLog,
-            onPlatformsDiscovered: (cands) => mergeDiscoveredPlatforms(cands),
+            onLog(entry) { if (revision === searchSourceRevision) recordDiagnosticLog(entry) },
             platformOrder: activePlatformOrderIds(),
             fileName: fileBaseName(firstEp?.path || ws.media.path),
             durationSeconds: firstEp?.durationSeconds || ws.media.durationSeconds,
@@ -3264,7 +3374,9 @@ export function register(host) {
               episodeCount: season?.episodes?.length || 1,
             },
           })
+          if (revision !== searchSourceRevision) return
           ws.candidates = results
+          ws.candidateRevision = revision
           storeCandidateCache(ws.media.id, seasonNum, ws.query, results)
         } catch (err) {
           ws.error = err?.name === "AbortError" ? "检索超时，请稍后重试" : err?.message || "检索失败"
@@ -3329,19 +3441,19 @@ export function register(host) {
         const shift = Number(newShift) || 0
         ws.shiftSeconds = shift
         const key = String(ws.media.id)
-        if (state.mediaBindings[key]) {
+        if (supportsBindingShift(state.mediaBindings[key])) {
           state.mediaBindings[key].shiftSeconds = shift
         }
         if (ws.media.itemType === "Series" && activeSeason.value) {
           for (const ep of activeSeason.value.episodes) {
             const epBind = state.mediaBindings[String(ep.id)]
-            if (epBind) epBind.shiftSeconds = shift
+            if (supportsBindingShift(epBind)) epBind.shiftSeconds = shift
           }
           const sKey = seriesKey(ws.media.title, activeSeason.value.seasonNumber)
           if (sKey && state.seriesSeasons[sKey]) {
             state.seriesSeasons[sKey].shiftSeconds = shift
             for (const v of Object.values(state.seriesSeasons[sKey].episodes || {})) {
-              v.shiftSeconds = shift
+              if (supportsBindingShift(v)) v.shiftSeconds = shift
             }
           }
         }
@@ -3421,6 +3533,10 @@ export function register(host) {
 
       function bindCandidate(cand) {
         if (!ws.media) return
+        if (ws.candidateRevision !== searchSourceRevision) {
+          host.utils.toast.error("弹幕源已变更，请重新检索")
+          return
+        }
         const ok = applyCandidateToMedia(ws.media, cand, activeSeason.value, ws.shiftSeconds)
         if (!ok) {
           host.utils.toast.error("该条目缺少可用剧集")
@@ -3444,7 +3560,7 @@ export function register(host) {
           }
           delete state.mutedMedia[key]
           const proto = effectiveMode.value === "dmku" ? "dmku" : "dplayer"
-          state.mediaBindings[key] = { kind: "pool", protocol: proto, poolId, shiftSeconds: ws.shiftSeconds }
+          state.mediaBindings[key] = { kind: "pool", protocol: proto, poolId }
         } else if (ws.customMode === "ext") {
           const url = ws.extVideoUrl.trim()
           if (!validateHttpUrl(url)) {
@@ -3477,7 +3593,6 @@ export function register(host) {
             url: ws.directUrl.trim(),
             format: ws.directFormat,
             platformBadge: "直链",
-            shiftSeconds: ws.shiftSeconds,
           }
         }
         saveState()
@@ -3517,6 +3632,10 @@ export function register(host) {
         if (!remoteValue) {
           delete state.mediaBindings[key]
           saveState()
+          return
+        }
+        if (ws.candidateRevision !== searchSourceRevision) {
+          host.utils.toast.error("弹幕源已变更，请重新检索")
           return
         }
         for (const cand of ws.candidates) {
@@ -3567,6 +3686,10 @@ export function register(host) {
 
       function renderWorkspaceDialog() {
         const media = ws.media
+        const existing = media ? state.mediaBindings[String(media.id)] : null
+        const showShift = ws.tab === "custom"
+          ? ws.customMode === "ext"
+          : effectiveMode.value === "dandan_v2" && (!existing || supportsBindingShift(existing))
         const isSeries = media?.itemType === "Series"
         const year = media ? extractYear(media) : 0
         const status = media ? mediaStatus(media) : null
@@ -4046,7 +4169,7 @@ export function register(host) {
                   ]),
             footer: ({ close }) =>
               h("div", { class: "dm-row-between", style: { width: "100%" } }, [
-                h("div", { class: "dm-candidate-actions" }, [
+                showShift ? h("div", { class: "dm-candidate-actions" }, [
                   h("span", { class: "pm-note" }, "时间轴偏移(秒)："),
                   h("input", {
                     type: "number",
@@ -4056,7 +4179,7 @@ export function register(host) {
                     value: ws.shiftSeconds,
                     onChange: (e) => applyShiftToCurrentBinding(e.target.value),
                   }),
-                ]),
+                ]) : null,
                 h("button", { type: "button", class: "pm-btn", onClick: close }, "关闭"),
               ]),
           }
@@ -4332,17 +4455,17 @@ export function register(host) {
                                 {
                                   value: "wait_4s",
                                   label: "尽量首播即加载（最多等 4 秒）",
-                                  hint: "起播前等待匹配结果，超时无缝转播放中后台匹配",
+                                  hint: "起播前最多等 4 秒，超时后的匹配结果供下次打开播放使用",
                                 },
                                 {
                                   value: "wait_1500ms",
                                   label: "快速尝试（最多等 1.5 秒）",
-                                  hint: "命中快源直接起播挂弹幕，慢源转后台完成",
+                                  hint: "起播前最多等 1.5 秒，超时后的匹配结果供下次打开播放使用",
                                 },
                                 {
                                   value: "during_play",
                                   label: "零等待起播，播放中后台匹配",
-                                  hint: "立即进入播放器，后台自动匹配整季供切集与重播使用",
+                                  hint: "立即使用已有绑定起播，后台匹配结果供下次打开播放使用",
                                 },
                               ],
                               onChange: (val) => {

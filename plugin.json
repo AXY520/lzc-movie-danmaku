@@ -1,7 +1,7 @@
 {
   "id": "danmaku",
   "name": "弹幕",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "多协议弹幕匹配、智能平台探测、防过期容灾、存储空间管理与诊断插件，适配 danmu_api、misaka_danmu_server、弹弹play v2、DPlayer v3、DMKU 及自定义模板网关。",
   "author": "LazyCat",
   "main": "index.js",
@@ -93,7 +93,7 @@
       "options": [
         { "label": "尽量首播加载（最多等待 4 秒，超时转后台匹配）", "value": "wait_4s" },
         { "label": "快速尝试（最多等待 1.5 秒，超时转后台匹配）", "value": "wait_1500ms" },
-        { "label": "零等待直接起播，在播放过程中后台完成匹配", "value": "during_play" }
+        { "label": "零等待起播，后台匹配结果供下次打开播放使用", "value": "during_play" }
       ]
     },
     {
