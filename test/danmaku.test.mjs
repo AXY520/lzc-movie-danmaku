@@ -15,7 +15,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_DIR = path.resolve(__dirname, "..")
 
-function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetchImpl }) {
+function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetchImpl, fetchToCacheImpl, deadlineMs }) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"))
   const mergedSettings = {}
   for (const s of manifest.settings || []) {
@@ -24,13 +24,32 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
   Object.assign(mergedSettings, settings)
 
   const cache = new Map()
+  const kv = new Map()
   const mediaById = new Map(mediaItems.map((it) => [Number(it.id), it]))
 
   const host = {
-    context: { userId: "u1", canManage: true, settingsRevision: 1, deadlineMs: Date.now() + 30_000, isCancelled: () => false },
+    context: {
+      userId: "u1",
+      canManage: true,
+      settingsRevision: 1,
+      deadlineMs: deadlineMs ?? Date.now() + 45_000,
+      isCancelled: () => false,
+    },
     settings: {
       get: (key) => mergedSettings[key],
       all: () => ({ ...mergedSettings }),
+    },
+    kv: {
+      get(key) {
+        if (!kv.has(key)) return { found: false, value: null }
+        return { found: true, value: kv.get(key) }
+      },
+      set(key, value) {
+        kv.set(key, value)
+      },
+      delete(key) {
+        kv.delete(key)
+      },
     },
     cache: {
       get(key) {
@@ -43,6 +62,7 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
       delete(key) {
         cache.delete(key)
       },
+      ...(fetchToCacheImpl ? { fetchToCache: fetchToCacheImpl } : {}),
     },
     fetch: fetchImpl,
     log: { info() {}, warn() {}, error() {}, debug() {} },
@@ -173,4 +193,53 @@ test("serve.comments matches episode on demand and caches series search across e
   assert.equal(body2.comments[0].m, "ep2 弹幕")
   assert.equal(calls.filter((c) => c.url.includes("/search/episodes")).length, 1)
   assert.equal(calls.filter((c) => c.url.includes("/comment/")).length, 2)
+})
+
+test("dandan_v2 prefers fetchToCache + cacheFile and retries transient/timeout errors", async () => {
+  const cacheFetches = []
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: "https://danmu.test/lazycat" },
+    mediaItems: [
+      { id: 18246, itemType: "Movie", title: "昆仑神宫", productionYear: 2020 },
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/search/episodes")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 648,
+                animeTitle: "昆仑神宫 (2020) from tencent",
+                typeDescription: "电影",
+                episodes: [{ episodeId: 648081, episodeTitle: "正片" }],
+              },
+            ],
+          }),
+        }
+      }
+      throw new Error("comment payload must not go through memory-capped fetch when fetchToCache is available")
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params)
+      if (cacheFetches.length === 1) {
+        throw new Error('Get "https://danmu.test/lazycat/api/v2/comment/648081?withRelated=true": context deadline exceeded')
+      }
+      return { ok: true, key: params.key, size: 8_397_668 }
+    },
+  })
+
+  const res1 = await host.serve("comments", { mediaId: "18246" })
+  assert.equal(res1.kind, "cacheFile")
+  assert.equal(res1.key, "dm:raw:rev1:ep648081")
+  assert.equal(cacheFetches.length, 2)
+  assert.ok(cacheFetches[0].timeoutMs <= 20000)
+
+  // Second play hits KV index directly without calling fetchToCache again.
+  const res2 = await host.serve("comments", { mediaId: "18246" })
+  assert.equal(res2.kind, "cacheFile")
+  assert.equal(res2.key, "dm:raw:rev1:ep648081")
+  assert.equal(cacheFetches.length, 2)
 })

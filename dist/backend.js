@@ -360,14 +360,23 @@ function normalizeCommentsPayload(rawText) {
 var DEFAULT_SERVICE_URL = "https://danmaku.axy.asia/lazycat";
 var EMPTY_RESPONSE_BODY = JSON.stringify({ count: 0, comments: [] });
 var SEARCH_CACHE_TTL_SEC = 24 * 60 * 60;
+var EMPTY_MATCH_CACHE_TTL_SEC = 5 * 60;
 var MIN_MATCH_SCORE = 55;
-function jsonResponse(payload) {
-  return {
+function jsonResponse(payload, opts = {}) {
+  const status = opts.status || 200;
+  const resp = {
     kind: "body",
-    status: 200,
+    status,
     contentType: "application/json; charset=utf-8",
     body: typeof payload === "string" ? payload : JSON.stringify(payload)
   };
+  if (status === 200 && Number(opts.cacheTtlSec) > 0) {
+    resp.cacheTtlSec = Number(opts.cacheTtlSec);
+  }
+  return resp;
+}
+function errorResponse(status, message) {
+  return jsonResponse({ error: String(message || "upstream danmaku error"), count: 0, comments: [] }, { status });
 }
 function getCacheJson(key) {
   try {
@@ -414,6 +423,18 @@ async function fetchText(url, settings, timeoutMs = 15e3) {
     throw err;
   }
   return res.text();
+}
+function logInfo(message, fields) {
+  try {
+    host?.log?.info?.(message, fields);
+  } catch {
+  }
+}
+function logWarn(message, fields) {
+  try {
+    host?.log?.warn?.(message, fields);
+  } catch {
+  }
 }
 function extractAnimesList(payload) {
   if (Array.isArray(payload)) return payload;
@@ -474,13 +495,16 @@ async function hydrateAnimesViaBangumi(apiBase, rawAnimes, settings) {
 }
 async function searchSingleV2Endpoint(serviceUrl, settings, target) {
   const apiBase = resolveApiBase(serviceUrl);
-  if (!apiBase) return [];
+  if (!apiBase) return { candidates: [], hadUpstreamError: false };
   const keyword = String(target.title || target.originalTitle || "").trim();
   const collected = [];
+  let hadUpstreamError = false;
   if (keyword) {
     let needBangumiFallback = false;
     try {
-      const data = await fetchJson(`${apiBase}/search/episodes?anime=${encodeURIComponent(keyword)}`, settings);
+      const data = await fetchJson(`${apiBase}/search/episodes?anime=${encodeURIComponent(keyword)}`, settings, {
+        timeoutMs: 22e3
+      });
       const animes = extractAnimesList(data);
       if (animes.length && animes.every((a) => !Array.isArray(a?.episodes) || !a.episodes.length)) {
         collected.push(...await hydrateAnimesViaBangumi(apiBase, animes, settings));
@@ -491,21 +515,41 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
         }
       }
       if (!collected.length) needBangumiFallback = true;
-    } catch {
-      needBangumiFallback = true;
+    } catch (err) {
+      logWarn("danmaku search/episodes failed", {
+        mediaId: target.mediaId,
+        apiBase,
+        keyword,
+        error: String(err?.message || err)
+      });
+      const status = Number(err?.status || 0);
+      if (status === 404 || status === 405) {
+        needBangumiFallback = true;
+      } else {
+        hadUpstreamError = true;
+      }
     }
-    if (needBangumiFallback && !collected.length) {
+    if (needBangumiFallback && !collected.length && !hadUpstreamError) {
       try {
-        const animeData = await fetchJson(`${apiBase}/search/anime?keyword=${encodeURIComponent(keyword)}`, settings);
+        const animeData = await fetchJson(`${apiBase}/search/anime?keyword=${encodeURIComponent(keyword)}`, settings, {
+          timeoutMs: 8e3
+        });
         const rawAnimes = extractAnimesList(animeData);
         if (rawAnimes.length) {
           collected.push(...await hydrateAnimesViaBangumi(apiBase, rawAnimes, settings));
         }
-      } catch {
+      } catch (err) {
+        hadUpstreamError = true;
+        logWarn("danmaku search/anime failed", {
+          mediaId: target.mediaId,
+          apiBase,
+          keyword,
+          error: String(err?.message || err)
+        });
       }
     }
   }
-  if (!collected.length && target.fileName) {
+  if (!collected.length && !hadUpstreamError && target.fileName) {
     try {
       const matchData = await fetchJson(`${apiBase}/match`, settings, {
         method: "POST",
@@ -516,13 +560,20 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
           videoDuration: target.durationSeconds || 0,
           matchMode: "hashAndFileName"
         },
-        timeoutMs: 1e4
+        timeoutMs: 6e3
       });
       collected.push(...matchesToCandidates(matchData, apiBase));
-    } catch {
+    } catch (err) {
+      hadUpstreamError = true;
+      logWarn("danmaku match failed", {
+        mediaId: target.mediaId,
+        apiBase,
+        fileName: target.fileName,
+        error: String(err?.message || err)
+      });
     }
   }
-  return collected;
+  return { candidates: collected, hadUpstreamError };
 }
 async function resolveTarget(mediaId) {
   const item = host.ext.media.get(mediaId);
@@ -575,13 +626,25 @@ async function resolveV2Candidate(settings, target) {
   const cacheKey = `dm:search:rev${rev}:${scopeKey}`;
   const cached = getCacheJson(cacheKey);
   if (cached && Array.isArray(cached.episodes)) {
-    return cached;
+    return { candidate: cached, upstreamFailed: false };
   }
-  let candidates = await searchSingleV2Endpoint(settings.serviceUrl, settings, target);
+  let { candidates, hadUpstreamError } = await searchSingleV2Endpoint(settings.serviceUrl, settings, target);
   if (!candidates.length && isHttpUrl(settings.fallbackServiceUrl)) {
-    candidates = await searchSingleV2Endpoint(settings.fallbackServiceUrl, settings, target);
+    const fb = await searchSingleV2Endpoint(settings.fallbackServiceUrl, settings, target);
+    candidates = fb.candidates;
+    hadUpstreamError = hadUpstreamError && fb.hadUpstreamError;
   }
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    logWarn("danmaku no candidates", {
+      mediaId: target.mediaId,
+      title: target.title,
+      originalTitle: target.originalTitle,
+      year: target.year,
+      serviceUrl: settings.serviceUrl,
+      upstreamFailed: hadUpstreamError
+    });
+    return { candidate: null, upstreamFailed: hadUpstreamError };
+  }
   const ranked = rankAnimeCandidates(candidates, target, {
     preferredPlatform: settings.preferredPlatform
   });
@@ -589,11 +652,86 @@ async function resolveV2Candidate(settings, target) {
     const seasonMismatch = target.seasonNumber > 0 && c.seasonNumber > 0 && c.seasonNumber !== target.seasonNumber;
     return c.score >= MIN_MATCH_SCORE && !seasonMismatch;
   });
-  if (!best) return null;
+  if (!best) {
+    const top = ranked[0];
+    logWarn("danmaku candidate below threshold", {
+      mediaId: target.mediaId,
+      title: target.title,
+      seasonNumber: target.seasonNumber,
+      candidateCount: ranked.length,
+      topTitle: top?.cleanTitle || top?.rawTitle || "",
+      topScore: top?.score ?? 0,
+      topSeason: top?.seasonNumber ?? 0,
+      minScore: MIN_MATCH_SCORE
+    });
+    return { candidate: null, upstreamFailed: false };
+  }
   putCacheJson(cacheKey, best, SEARCH_CACHE_TTL_SEC);
-  return best;
+  return { candidate: best, upstreamFailed: false };
+}
+var COMMENT_CACHE_TTL_SEC = 6 * 60 * 60;
+var MAX_LARGE_DANMAKU_BYTES = 64 * 1024 * 1024;
+function buildRawCommentCacheKey(episodeId) {
+  const rev = Number(host.context?.settingsRevision) || 1;
+  const safeEp = String(episodeId || "").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `dm:raw:rev${rev}:ep${safeEp}`;
+}
+function remainingBudgetMs(reserveMs = 1500) {
+  const deadline = Number(host?.context?.deadlineMs || 0);
+  if (!deadline) return 45e3;
+  return Math.max(0, deadline - Date.now() - reserveMs);
+}
+function tryFetchLargeToCache(url, episodeId, settings, timeoutMs = 2e4) {
+  if (typeof host?.cache?.fetchToCache !== "function" || !episodeId) return null;
+  const key = buildRawCommentCacheKey(episodeId);
+  const res = host.cache.fetchToCache({
+    url,
+    method: "GET",
+    headers: buildAuthHeaders(settings),
+    key,
+    ttlSec: COMMENT_CACHE_TTL_SEC,
+    maxBytes: MAX_LARGE_DANMAKU_BYTES,
+    timeoutMs,
+    contentType: "application/json; charset=utf-8"
+  });
+  try {
+    host.kv.set(key, { size: Number(res?.size || 0), cachedAt: Date.now() }, {
+      scope: "user",
+      ttlSec: COMMENT_CACHE_TTL_SEC - 300
+    });
+  } catch {
+  }
+  return {
+    kind: "cacheFile",
+    key,
+    contentType: "application/json; charset=utf-8",
+    _size: Number(res?.size || 0)
+  };
+}
+function isTransientNetworkError(msg) {
+  return /tls handshake timeout|context deadline exceeded|client\.timeout|eof|connection reset|broken pipe|i\/o timeout|upstream returned http 50[234]/i.test(
+    String(msg || "")
+  );
 }
 async function fetchEpisodeComments(candidate, episode, settings) {
+  const epKey = episode.episodeId || "";
+  const canStreamToCache = Boolean(epKey && typeof host?.cache?.fetchToCache === "function");
+  if (canStreamToCache) {
+    try {
+      const rawKey = buildRawCommentCacheKey(epKey);
+      const hit = host.kv.get(rawKey, { scope: "user" });
+      if (hit?.found) {
+        return {
+          kind: "cacheFile",
+          key: rawKey,
+          contentType: "application/json; charset=utf-8",
+          _size: Number(hit.value?.size || 0),
+          _cached: true
+        };
+      }
+    } catch {
+    }
+  }
   const urls = [];
   const primaryBase = candidate.serviceBase || resolveApiBase(settings.serviceUrl);
   const fallbackBase = resolveApiBase(settings.fallbackServiceUrl);
@@ -612,11 +750,45 @@ async function fetchEpisodeComments(candidate, episode, settings) {
       urls.push(`${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`);
     }
   }
-  for (const url of urls) {
+  for (let urlIdx = 0; urlIdx < urls.length; urlIdx++) {
+    const url = urls[urlIdx];
+    const hasNextUrl = urlIdx + 1 < urls.length;
+    if (canStreamToCache) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const budget2 = remainingBudgetMs();
+        if (budget2 < 2500) break;
+        const timeoutMs = hasNextUrl ? Math.min(15e3, Math.max(4e3, Math.floor(budget2 * 0.55))) : Math.min(2e4, budget2);
+        try {
+          const cached = tryFetchLargeToCache(url, epKey, settings, timeoutMs);
+          if (cached) return cached;
+        } catch (err) {
+          const msg = String(err?.message || err);
+          logWarn("danmaku comment fetchToCache failed", {
+            episodeId: epKey,
+            url,
+            attempt,
+            timeoutMs,
+            error: msg
+          });
+          if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs() >= (hasNextUrl ? 12e3 : 5e3)) {
+            continue;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+    const budget = remainingBudgetMs();
+    if (budget < 2500) break;
     try {
-      const text = await fetchText(url, settings);
+      const text = await fetchText(url, settings, Math.min(15e3, budget));
       return normalizeCommentsPayload(text);
-    } catch {
+    } catch (err) {
+      logWarn("danmaku comment url failed", {
+        episodeId: epKey,
+        url,
+        error: String(err?.message || err)
+      });
     }
   }
   return null;
@@ -633,25 +805,88 @@ var backend_default = {
         ...rawSettings,
         serviceUrl: isHttpUrl(rawSettings.serviceUrl) ? rawSettings.serviceUrl : DEFAULT_SERVICE_URL
       };
+      const startedAt = Date.now();
       const target = await resolveTarget(mediaId);
       if (!target || !target.title && !target.fileName) {
+        logWarn("danmaku target unresolved", { mediaId });
         return jsonResponse(EMPTY_RESPONSE_BODY);
       }
       const mode = detectEffectiveApiMode(settings);
       try {
         if (mode !== "dandan_v2") {
           const direct = await fetchDirectProtocolComments(mode, settings, target);
+          logInfo("danmaku served direct", {
+            mediaId,
+            mode,
+            title: target.title,
+            count: direct?.count ?? 0,
+            elapsedMs: Date.now() - startedAt
+          });
           return jsonResponse(direct || EMPTY_RESPONSE_BODY);
         }
-        const candidate = await resolveV2Candidate(settings, target);
-        if (!candidate) return jsonResponse(EMPTY_RESPONSE_BODY);
+        const { candidate, upstreamFailed } = await resolveV2Candidate(settings, target);
+        if (!candidate) {
+          if (upstreamFailed) {
+            return errorResponse(504, "danmaku upstream timeout or error");
+          }
+          return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC });
+        }
+        const animeTitle = candidate.cleanTitle || candidate.rawTitle || "";
         const episode = pickEpisode(candidate, target);
-        if (!episode) return jsonResponse(EMPTY_RESPONSE_BODY);
+        if (!episode) {
+          logWarn("danmaku episode not found", {
+            mediaId,
+            title: target.title,
+            animeTitle,
+            episodeNumber: target.episodeNumber,
+            availableEpisodes: Array.isArray(candidate.episodes) ? candidate.episodes.length : 0
+          });
+          return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC });
+        }
         const payload = await fetchEpisodeComments(candidate, episode, settings);
-        return jsonResponse(payload || EMPTY_RESPONSE_BODY);
+        if (!payload) {
+          logWarn("danmaku comment fetch empty", {
+            mediaId,
+            title: target.title,
+            animeTitle,
+            episodeId: episode.episodeId || "",
+            elapsedMs: Date.now() - startedAt
+          });
+          return errorResponse(504, "danmaku comment fetch failed");
+        }
+        if (payload.kind === "cacheFile") {
+          logInfo("danmaku served cacheFile", {
+            mediaId,
+            title: target.title,
+            animeTitle,
+            episodeId: episode.episodeId || "",
+            sizeBytes: payload._size || 0,
+            cached: Boolean(payload._cached),
+            elapsedMs: Date.now() - startedAt
+          });
+          return {
+            kind: "cacheFile",
+            key: payload.key,
+            contentType: payload.contentType
+          };
+        }
+        logInfo("danmaku served", {
+          mediaId,
+          title: target.title,
+          animeTitle,
+          episodeId: episode.episodeId || "",
+          count: payload.count ?? 0,
+          elapsedMs: Date.now() - startedAt
+        });
+        return jsonResponse(payload);
       } catch (err) {
-        host.log.warn("danmaku fetch failed", { mediaId, error: String(err?.message || err) });
-        return jsonResponse(EMPTY_RESPONSE_BODY);
+        logWarn("danmaku fetch failed", {
+          mediaId,
+          title: target.title,
+          error: String(err?.message || err),
+          elapsedMs: Date.now() - startedAt
+        });
+        return errorResponse(504, err?.message || "danmaku fetch failed");
       }
     }
   }
