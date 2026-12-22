@@ -1,7 +1,8 @@
 const TITLE_PUNCT_RE = /[\s·・:：\-—_~～!！?？,，.。()（）【】[\]《》<>'"“”‘’/\\]+/g
-const EXTRA_RE = /(?:预告|花絮|彩蛋|特辑|幕后|先导|片花|番外|SP|OVA|PV|CM|NCOP|NCED|Trailer|Teaser|Preview)/i
-const SPINOFF_RE = /(?:预告|花絮|彩蛋|特辑|幕后|先导|片花|精编版|速看|解说|合集|reaction)/i
+const EXTRA_RE = /(?:预告|花絮|彩蛋|特辑|先导|片花|番外|幕后(?:花絮|特辑|制作|纪实|纪录|揭秘)|^幕后(?:$|[\s:：-])|\b(?:SP|OVA|OAD|PV|CM|NCOP|NCED|Trailer|Teaser|Preview)\b)/i
+const SPINOFF_RE = /(?:预告|花絮|彩蛋|特辑|幕后(?:花絮|特辑|制作|纪实|纪录|揭秘)|先导|片花|精编版|速看|解说|合集|\breaction\b)/i
 const CN_NUMS = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+const CJK_RE = /[\u3400-\u9fff]/
 
 const PLATFORM_RULES = [
   { id: "bilibili", rank: 14, re: /(?:bilibili|b站|哔哩哔哩|b23\.tv)/i },
@@ -10,6 +11,10 @@ const PLATFORM_RULES = [
   { id: "youku", rank: 11, re: /(?:youku|优酷)/i },
   { id: "mgtv", rank: 10, re: /(?:mgtv|芒果)/i },
 ]
+
+export function hasCjk(value) {
+  return CJK_RE.test(String(value || ""))
+}
 
 export function isHttpUrl(raw) {
   return /^https?:\/\/[^\s]+$/i.test(String(raw || "").trim())
@@ -81,6 +86,107 @@ export function fileBaseName(pathStr) {
   if (!s) return ""
   const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"))
   return idx >= 0 ? s.slice(idx + 1) : s
+}
+
+const VIDEO_EXT_RE = /\.(mkv|mp4|avi|rmvb|rm|wmv|mov|flv|ts|m2ts|webm|iso|mpg|mpeg)$/i
+const FILE_NOISE_RE = new RegExp(
+  [
+    "^(?:\\d{3,4}[pi]|[248]k|uhd|hdr\\d*|bd|bdrip|bluray|blu-ray|remux|web|web-dl|webdl|webrip|hdtv|dvd|dvdrip|hd|hdrip)(?![a-z])",
+    "^(?:x26[45]|h\\.?26[45]|hevc|avc|aac|ac3|eac3|ddp\\d*(?:\\.\\d)?|dts|truehd|atmos|flac|10bit|8bit)$",
+    "^(?:19|20)\\d{2}$",
+    "^s\\d{1,2}(?:e\\d{1,4})?(?:v\\d)?$",
+    "^ep?\\d{1,4}(?:v\\d)?$",
+    "^第\\s*(?:\\d{1,4}|[一二三四五六七八九十]{1,3})\\s*[集话話期回篇季]$",
+    "中字|中英|双语|国语|粤语|国粤|简繁|字幕|导演|剪辑|加长|未删|完整|修复|重制|蓝光|高清|超清|原盘|特效",
+  ].join("|"),
+  "i"
+)
+
+const SEASON_DIR_RE = /^(?:season\s*(\d{1,2})|s(\d{1,2})|第\s*(\d{1,2}|[一二三四五六七八九十]{1,2})\s*季|specials?|sp|ova|bdmv|stream|video_ts)$/i
+const USER_HOME_PARENT_RE = /^(?:\.remotefs|home|users)$/i
+const GENERIC_DIR_RE = /^(?:downloads?|videos?|movies?|tv|tv[\s._-]*shows?|series|animes?|cartoons?|media|medialib|others?|files?|home|root|share|shared|public|nas|usb|disk\d*|vol\d*|volume\d*|mnt|data|cloud|aliyun|quark|baidu|115|pikpak|strm|电影|电视剧|剧集|动漫|动画|番剧|日番|国漫|美剧|日剧|韩剧|港剧|综艺|纪录片|视频|影视|下载|其他|未分类|网盘|云盘)$/i
+
+// Turns a release-style file name ("阳光姐妹淘.导演剪辑加长版.1080p.BD中字.mkv") into a search keyword ("阳光姐妹淘").
+export function cleanFileNameTitle(fileName) {
+  let base = String(fileName || "").trim().replace(VIDEO_EXT_RE, "")
+  if (!base) return ""
+  base = base.replace(/[【\[(（][^】\])）]*[】\])）]/g, " ")
+  const tokens = base.split(/[.\s_]+/).filter(Boolean)
+  const kept = []
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (kept.length > 0) {
+      if (FILE_NOISE_RE.test(token)) break
+      if (token === "-" || token === "—") {
+        const next = tokens[i + 1]
+        if (!next || /^\d{1,4}(?:v\d)?$/i.test(next) || FILE_NOISE_RE.test(next)) break
+      }
+    }
+    kept.push(token)
+  }
+  return kept.join(" ").replace(/\s+/g, " ").trim()
+}
+
+export function parseVideoFileHints(pathStr, rawFileName) {
+  const fileName = String(rawFileName || fileBaseName(pathStr) || "").trim()
+  const stem = fileName.replace(VIDEO_EXT_RE, "").replace(/\[[0-9a-f]{8}\]/gi, " ")
+  const cleanTitle = cleanFileNameTitle(fileName)
+
+  let seasonNumber = 0
+  let episodeNumber = 0
+  const seMatch = /(?:^|[\s._\-[【(])S(\d{1,2})\s*E(\d{1,4})(?:v\d)?(?=$|[\s._\-\]】)])/i.exec(stem)
+  if (seMatch) {
+    seasonNumber = Number(seMatch[1]) || 0
+    episodeNumber = Number(seMatch[2]) || 0
+  } else {
+    const cnSeason = /第\s*(\d{1,2}|[一二三四五六七八九十]{1,2})\s*季/.exec(stem)
+    if (cnSeason) seasonNumber = parseCnOrDigits(cnSeason[1]) || 0
+    const cnEp = /第\s*(\d{1,4}|[一二三四五六七八九十]{1,3})\s*[集话話期回]/.exec(stem)
+    if (cnEp) {
+      episodeNumber = parseCnOrDigits(cnEp[1]) || 0
+    } else {
+      const epMatch = /(?:^|[\s._\-[【(])EP?\s*(\d{1,4})(?:v\d)?(?=$|[\s._\-\]】)])/i.exec(stem)
+      if (epMatch) {
+        episodeNumber = Number(epMatch[1]) || 0
+      } else {
+        const dashEp = /\s-\s*(\d{1,4})(?:v\d)?(?=$|[\s._[\](（])/.exec(stem)
+        if (dashEp) episodeNumber = Number(dashEp[1]) || 0
+      }
+    }
+  }
+
+  let year = 0
+  const tokens = stem.replace(/[【\[(（][^】\])）]*[】\])）]/g, " ").split(/[.\s_]+/).filter(Boolean)
+  for (let i = 1; i < tokens.length; i++) {
+    if (/^(?:19|20)\d{2}$/.test(tokens[i])) {
+      year = Number(tokens[i])
+      break
+    }
+  }
+
+  let folderTitle = ""
+  const segments = String(pathStr || "").trim().split(/[\\/]+/).filter(Boolean)
+  if (segments.length >= 2) {
+    let dirIdx = segments.length - 2
+    while (dirIdx >= 0 && SEASON_DIR_RE.test(segments[dirIdx])) {
+      const sm = SEASON_DIR_RE.exec(segments[dirIdx])
+      if (!seasonNumber && sm) {
+        seasonNumber = parseCnOrDigits(sm[1] || sm[2] || sm[3]) || 0
+      }
+      dirIdx -= 1
+    }
+    if (dirIdx >= 0) {
+      const candidateDir = segments[dirIdx]
+      const parentOfDir = dirIdx > 0 ? segments[dirIdx - 1] : ""
+      const isUserRoot = USER_HOME_PARENT_RE.test(parentOfDir)
+      const isHiddenOrDrive = candidateDir.startsWith(".") || /^[a-z]:$/i.test(candidateDir)
+      if (!isUserRoot && !isHiddenOrDrive && !GENERIC_DIR_RE.test(candidateDir)) {
+        folderTitle = cleanFileNameTitle(candidateDir) || candidateDir.trim()
+      }
+    }
+  }
+
+  return { cleanTitle, folderTitle, seasonNumber, episodeNumber, year }
 }
 
 export function extractYear(media) {
@@ -213,20 +319,46 @@ export function parseAnimeCandidate(raw) {
   }
 }
 
+function charDiceSimilarity(a, b) {
+  if (!a || !b || a.length < 2 || b.length < 2) return 0
+  if (!hasCjk(a) || !hasCjk(b)) return 0
+  const counts = new Map()
+  for (const ch of a) counts.set(ch, (counts.get(ch) || 0) + 1)
+  let common = 0
+  for (const ch of b) {
+    const c = counts.get(ch) || 0
+    if (c > 0) {
+      common += 1
+      counts.set(ch, c - 1)
+    }
+  }
+  return (2 * common) / (a.length + b.length)
+}
+
+export function isContinuousAbsoluteMatch(cand, target = {}) {
+  const targetSeason = Number(target.seasonNumber) || 0
+  const targetEp = Number(target.episodeNumber) || 0
+  if (targetSeason <= 1 || targetEp <= 24) return false
+  const candSeason = Number(cand?.seasonNumber) || 0
+  if (candSeason > 1) return false
+  const episodes = Array.isArray(cand?.episodes) ? cand.episodes : []
+  return episodes.some((e) => !e.isExtra && e.episodeNumber === targetEp)
+}
+
 export function rankAnimeCandidates(rawList, target = {}, options = {}) {
   const preferred = String(options.preferredPlatform || "auto").trim().toLowerCase()
   const candidates = (Array.isArray(rawList) ? rawList : [])
     .map((item) => (item?.cleanTitle && Array.isArray(item?.episodes) ? item : parseAnimeCandidate(item)))
     .filter((item) => item.episodes.length > 0)
 
-  const targetTitles = [target.title, target.originalTitle]
-    .map((v) => normalizeTitle(v))
-    .filter(Boolean)
-  const rawTargetText = `${target.title || ""} ${target.originalTitle || ""}`
+  const rawTitles = [target.title, target.originalTitle, ...(Array.isArray(target.altTitles) ? target.altTitles : [])]
+  const targetTitles = [...new Set(rawTitles.map((v) => normalizeTitle(v)).filter(Boolean))]
+  const rawTargetText = rawTitles.filter(Boolean).join(" ")
   const targetYear = Number(target.year) || 0
   const targetSeason = Number(target.seasonNumber) || 0
+  const targetEp = Number(target.episodeNumber) || 0
   const targetEpCount = Number(target.episodeCount) || 0
-  const isMovie = target.itemType === "Movie"
+  const isMovie = target.itemType === "Movie" || (target.itemType === "Video" && !targetSeason && !targetEp)
 
   const scored = candidates.map((cand) => {
     let score = (cand.platformRank ?? 8) + (cand.matchBonus || 0)
@@ -245,6 +377,11 @@ export function rankAnimeCandidates(rawList, target = {}, options = {}) {
         titleScore = Math.max(titleScore, Math.max(28, 74 - diff * 5))
       } else if (normClean.includes(t) || t.includes(normBase)) {
         titleScore = Math.max(titleScore, 36)
+      } else {
+        const dice = charDiceSimilarity(t, normBase)
+        if (dice >= 0.6) {
+          titleScore = Math.max(titleScore, Math.round(dice * 72))
+        }
       }
     }
     score += titleScore
@@ -260,10 +397,12 @@ export function rankAnimeCandidates(rawList, target = {}, options = {}) {
       else score -= 32
     }
 
+    const continuousAbs = isContinuousAbsoluteMatch(cand, target)
     if (targetSeason > 0 && cand.seasonNumber > 0) {
-      score += cand.seasonNumber === targetSeason ? 35 : -45
+      if (cand.seasonNumber === targetSeason) score += 35
+      else if (!continuousAbs) score -= 45
     } else if (targetSeason > 1 && cand.seasonNumber === 0 && !cand.cleanTitle.includes(String(targetSeason))) {
-      score -= 18
+      if (!continuousAbs) score -= 18
     }
 
     const isCandMovie = cand.category.includes("电影") || cand.category.toLowerCase() === "movie"
@@ -297,13 +436,19 @@ export function pickEpisode(candidate, target = {}) {
     return episodes.find((e) => !e.isExtra) || episodes[0]
   }
   const epNum = Number(target.episodeNumber) || 0
+  const nonExtra = episodes.filter((e) => !e.isExtra)
   if (epNum > 0) {
-    const exact = episodes.find((e) => !e.isExtra && e.episodeNumber === epNum)
+    const exact = nonExtra.find((e) => e.episodeNumber === epNum)
     if (exact) return exact
-    const nonExtra = episodes.filter((e) => !e.isExtra)
     if (nonExtra[epNum - 1]) return nonExtra[epNum - 1]
+    if (episodes.length === 1 && Number(candidate?.matchBonus) >= 25) return episodes[0]
+    return null
   }
   if (episodes.length === 1) return episodes[0]
+  const isCandMovie = String(candidate?.category || "").includes("电影") || String(candidate?.category || "").toLowerCase() === "movie"
+  if (target.itemType === "Video" && (nonExtra.length === 1 || isCandMovie)) {
+    return nonExtra[0] || episodes[0]
+  }
   return null
 }
 

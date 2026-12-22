@@ -25,9 +25,10 @@ module.exports = __toCommonJS(backend_exports);
 
 // src/match.mjs
 var TITLE_PUNCT_RE = /[\s·・:：\-—_~～!！?？,，.。()（）【】[\]《》<>'"“”‘’/\\]+/g;
-var EXTRA_RE = /(?:预告|花絮|彩蛋|特辑|幕后|先导|片花|番外|SP|OVA|PV|CM|NCOP|NCED|Trailer|Teaser|Preview)/i;
-var SPINOFF_RE = /(?:预告|花絮|彩蛋|特辑|幕后|先导|片花|精编版|速看|解说|合集|reaction)/i;
+var EXTRA_RE = /(?:预告|花絮|彩蛋|特辑|先导|片花|番外|幕后(?:花絮|特辑|制作|纪实|纪录|揭秘)|^幕后(?:$|[\s:：-])|\b(?:SP|OVA|OAD|PV|CM|NCOP|NCED|Trailer|Teaser|Preview)\b)/i;
+var SPINOFF_RE = /(?:预告|花絮|彩蛋|特辑|幕后(?:花絮|特辑|制作|纪实|纪录|揭秘)|先导|片花|精编版|速看|解说|合集|\breaction\b)/i;
 var CN_NUMS = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+var CJK_RE = /[\u3400-\u9fff]/;
 var PLATFORM_RULES = [
   { id: "bilibili", rank: 14, re: /(?:bilibili|b站|哔哩哔哩|b23\.tv)/i },
   { id: "tencent", rank: 13, re: /(?:tencent|qq\.com|v\.qq|腾讯)/i },
@@ -35,6 +36,9 @@ var PLATFORM_RULES = [
   { id: "youku", rank: 11, re: /(?:youku|优酷)/i },
   { id: "mgtv", rank: 10, re: /(?:mgtv|芒果)/i }
 ];
+function hasCjk(value) {
+  return CJK_RE.test(String(value || ""));
+}
 function isHttpUrl(raw) {
   return /^https?:\/\/[^\s]+$/i.test(String(raw || "").trim());
 }
@@ -95,6 +99,98 @@ function fileBaseName(pathStr) {
   if (!s) return "";
   const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
   return idx >= 0 ? s.slice(idx + 1) : s;
+}
+var VIDEO_EXT_RE = /\.(mkv|mp4|avi|rmvb|rm|wmv|mov|flv|ts|m2ts|webm|iso|mpg|mpeg)$/i;
+var FILE_NOISE_RE = new RegExp(
+  [
+    "^(?:\\d{3,4}[pi]|[248]k|uhd|hdr\\d*|bd|bdrip|bluray|blu-ray|remux|web|web-dl|webdl|webrip|hdtv|dvd|dvdrip|hd|hdrip)(?![a-z])",
+    "^(?:x26[45]|h\\.?26[45]|hevc|avc|aac|ac3|eac3|ddp\\d*(?:\\.\\d)?|dts|truehd|atmos|flac|10bit|8bit)$",
+    "^(?:19|20)\\d{2}$",
+    "^s\\d{1,2}(?:e\\d{1,4})?(?:v\\d)?$",
+    "^ep?\\d{1,4}(?:v\\d)?$",
+    "^第\\s*(?:\\d{1,4}|[一二三四五六七八九十]{1,3})\\s*[集话話期回篇季]$",
+    "中字|中英|双语|国语|粤语|国粤|简繁|字幕|导演|剪辑|加长|未删|完整|修复|重制|蓝光|高清|超清|原盘|特效"
+  ].join("|"),
+  "i"
+);
+var SEASON_DIR_RE = /^(?:season\s*(\d{1,2})|s(\d{1,2})|第\s*(\d{1,2}|[一二三四五六七八九十]{1,2})\s*季|specials?|sp|ova|bdmv|stream|video_ts)$/i;
+var USER_HOME_PARENT_RE = /^(?:\.remotefs|home|users)$/i;
+var GENERIC_DIR_RE = /^(?:downloads?|videos?|movies?|tv|tv[\s._-]*shows?|series|animes?|cartoons?|media|medialib|others?|files?|home|root|share|shared|public|nas|usb|disk\d*|vol\d*|volume\d*|mnt|data|cloud|aliyun|quark|baidu|115|pikpak|strm|电影|电视剧|剧集|动漫|动画|番剧|日番|国漫|美剧|日剧|韩剧|港剧|综艺|纪录片|视频|影视|下载|其他|未分类|网盘|云盘)$/i;
+function cleanFileNameTitle(fileName) {
+  let base = String(fileName || "").trim().replace(VIDEO_EXT_RE, "");
+  if (!base) return "";
+  base = base.replace(/[【\[(（][^】\])）]*[】\])）]/g, " ");
+  const tokens = base.split(/[.\s_]+/).filter(Boolean);
+  const kept = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (kept.length > 0) {
+      if (FILE_NOISE_RE.test(token)) break;
+      if (token === "-" || token === "—") {
+        const next = tokens[i + 1];
+        if (!next || /^\d{1,4}(?:v\d)?$/i.test(next) || FILE_NOISE_RE.test(next)) break;
+      }
+    }
+    kept.push(token);
+  }
+  return kept.join(" ").replace(/\s+/g, " ").trim();
+}
+function parseVideoFileHints(pathStr, rawFileName) {
+  const fileName = String(rawFileName || fileBaseName(pathStr) || "").trim();
+  const stem = fileName.replace(VIDEO_EXT_RE, "").replace(/\[[0-9a-f]{8}\]/gi, " ");
+  const cleanTitle = cleanFileNameTitle(fileName);
+  let seasonNumber = 0;
+  let episodeNumber = 0;
+  const seMatch = /(?:^|[\s._\-[【(])S(\d{1,2})\s*E(\d{1,4})(?:v\d)?(?=$|[\s._\-\]】)])/i.exec(stem);
+  if (seMatch) {
+    seasonNumber = Number(seMatch[1]) || 0;
+    episodeNumber = Number(seMatch[2]) || 0;
+  } else {
+    const cnSeason = /第\s*(\d{1,2}|[一二三四五六七八九十]{1,2})\s*季/.exec(stem);
+    if (cnSeason) seasonNumber = parseCnOrDigits(cnSeason[1]) || 0;
+    const cnEp = /第\s*(\d{1,4}|[一二三四五六七八九十]{1,3})\s*[集话話期回]/.exec(stem);
+    if (cnEp) {
+      episodeNumber = parseCnOrDigits(cnEp[1]) || 0;
+    } else {
+      const epMatch = /(?:^|[\s._\-[【(])EP?\s*(\d{1,4})(?:v\d)?(?=$|[\s._\-\]】)])/i.exec(stem);
+      if (epMatch) {
+        episodeNumber = Number(epMatch[1]) || 0;
+      } else {
+        const dashEp = /\s-\s*(\d{1,4})(?:v\d)?(?=$|[\s._[\](（])/.exec(stem);
+        if (dashEp) episodeNumber = Number(dashEp[1]) || 0;
+      }
+    }
+  }
+  let year = 0;
+  const tokens = stem.replace(/[【\[(（][^】\])）]*[】\])）]/g, " ").split(/[.\s_]+/).filter(Boolean);
+  for (let i = 1; i < tokens.length; i++) {
+    if (/^(?:19|20)\d{2}$/.test(tokens[i])) {
+      year = Number(tokens[i]);
+      break;
+    }
+  }
+  let folderTitle = "";
+  const segments = String(pathStr || "").trim().split(/[\\/]+/).filter(Boolean);
+  if (segments.length >= 2) {
+    let dirIdx = segments.length - 2;
+    while (dirIdx >= 0 && SEASON_DIR_RE.test(segments[dirIdx])) {
+      const sm = SEASON_DIR_RE.exec(segments[dirIdx]);
+      if (!seasonNumber && sm) {
+        seasonNumber = parseCnOrDigits(sm[1] || sm[2] || sm[3]) || 0;
+      }
+      dirIdx -= 1;
+    }
+    if (dirIdx >= 0) {
+      const candidateDir = segments[dirIdx];
+      const parentOfDir = dirIdx > 0 ? segments[dirIdx - 1] : "";
+      const isUserRoot = USER_HOME_PARENT_RE.test(parentOfDir);
+      const isHiddenOrDrive = candidateDir.startsWith(".") || /^[a-z]:$/i.test(candidateDir);
+      if (!isUserRoot && !isHiddenOrDrive && !GENERIC_DIR_RE.test(candidateDir)) {
+        folderTitle = cleanFileNameTitle(candidateDir) || candidateDir.trim();
+      }
+    }
+  }
+  return { cleanTitle, folderTitle, seasonNumber, episodeNumber, year };
 }
 function extractYear(media) {
   if (Number(media?.productionYear) > 1800) return Number(media.productionYear);
@@ -199,15 +295,41 @@ function parseAnimeCandidate(raw) {
     serviceBase: String(raw?.serviceBase || "")
   };
 }
+function charDiceSimilarity(a, b) {
+  if (!a || !b || a.length < 2 || b.length < 2) return 0;
+  if (!hasCjk(a) || !hasCjk(b)) return 0;
+  const counts = /* @__PURE__ */ new Map();
+  for (const ch of a) counts.set(ch, (counts.get(ch) || 0) + 1);
+  let common = 0;
+  for (const ch of b) {
+    const c = counts.get(ch) || 0;
+    if (c > 0) {
+      common += 1;
+      counts.set(ch, c - 1);
+    }
+  }
+  return 2 * common / (a.length + b.length);
+}
+function isContinuousAbsoluteMatch(cand, target = {}) {
+  const targetSeason = Number(target.seasonNumber) || 0;
+  const targetEp = Number(target.episodeNumber) || 0;
+  if (targetSeason <= 1 || targetEp <= 24) return false;
+  const candSeason = Number(cand?.seasonNumber) || 0;
+  if (candSeason > 1) return false;
+  const episodes = Array.isArray(cand?.episodes) ? cand.episodes : [];
+  return episodes.some((e) => !e.isExtra && e.episodeNumber === targetEp);
+}
 function rankAnimeCandidates(rawList, target = {}, options = {}) {
   const preferred = String(options.preferredPlatform || "auto").trim().toLowerCase();
   const candidates = (Array.isArray(rawList) ? rawList : []).map((item) => item?.cleanTitle && Array.isArray(item?.episodes) ? item : parseAnimeCandidate(item)).filter((item) => item.episodes.length > 0);
-  const targetTitles = [target.title, target.originalTitle].map((v) => normalizeTitle(v)).filter(Boolean);
-  const rawTargetText = `${target.title || ""} ${target.originalTitle || ""}`;
+  const rawTitles = [target.title, target.originalTitle, ...Array.isArray(target.altTitles) ? target.altTitles : []];
+  const targetTitles = [...new Set(rawTitles.map((v) => normalizeTitle(v)).filter(Boolean))];
+  const rawTargetText = rawTitles.filter(Boolean).join(" ");
   const targetYear = Number(target.year) || 0;
   const targetSeason = Number(target.seasonNumber) || 0;
+  const targetEp = Number(target.episodeNumber) || 0;
   const targetEpCount = Number(target.episodeCount) || 0;
-  const isMovie = target.itemType === "Movie";
+  const isMovie = target.itemType === "Movie" || target.itemType === "Video" && !targetSeason && !targetEp;
   const scored = candidates.map((cand) => {
     let score = (cand.platformRank ?? 8) + (cand.matchBonus || 0);
     if (preferred && preferred !== "auto" && cand.platform === preferred) {
@@ -224,6 +346,11 @@ function rankAnimeCandidates(rawList, target = {}, options = {}) {
         titleScore = Math.max(titleScore, Math.max(28, 74 - diff * 5));
       } else if (normClean.includes(t) || t.includes(normBase)) {
         titleScore = Math.max(titleScore, 36);
+      } else {
+        const dice = charDiceSimilarity(t, normBase);
+        if (dice >= 0.6) {
+          titleScore = Math.max(titleScore, Math.round(dice * 72));
+        }
       }
     }
     score += titleScore;
@@ -236,10 +363,12 @@ function rankAnimeCandidates(rawList, target = {}, options = {}) {
       else if (diff === 1) score += 12;
       else score -= 32;
     }
+    const continuousAbs = isContinuousAbsoluteMatch(cand, target);
     if (targetSeason > 0 && cand.seasonNumber > 0) {
-      score += cand.seasonNumber === targetSeason ? 35 : -45;
+      if (cand.seasonNumber === targetSeason) score += 35;
+      else if (!continuousAbs) score -= 45;
     } else if (targetSeason > 1 && cand.seasonNumber === 0 && !cand.cleanTitle.includes(String(targetSeason))) {
-      score -= 18;
+      if (!continuousAbs) score -= 18;
     }
     const isCandMovie = cand.category.includes("电影") || cand.category.toLowerCase() === "movie";
     const isCandShortDrama = /(?:短剧|微短剧)/.test(cand.category);
@@ -269,13 +398,19 @@ function pickEpisode(candidate, target = {}) {
     return episodes.find((e) => !e.isExtra) || episodes[0];
   }
   const epNum = Number(target.episodeNumber) || 0;
+  const nonExtra = episodes.filter((e) => !e.isExtra);
   if (epNum > 0) {
-    const exact = episodes.find((e) => !e.isExtra && e.episodeNumber === epNum);
+    const exact = nonExtra.find((e) => e.episodeNumber === epNum);
     if (exact) return exact;
-    const nonExtra = episodes.filter((e) => !e.isExtra);
     if (nonExtra[epNum - 1]) return nonExtra[epNum - 1];
+    if (episodes.length === 1 && Number(candidate?.matchBonus) >= 25) return episodes[0];
+    return null;
   }
   if (episodes.length === 1) return episodes[0];
+  const isCandMovie = String(candidate?.category || "").includes("电影") || String(candidate?.category || "").toLowerCase() === "movie";
+  if (target.itemType === "Video" && (nonExtra.length === 1 || isCandMovie)) {
+    return nonExtra[0] || episodes[0];
+  }
   return null;
 }
 function decodeXmlEntities(str) {
@@ -476,7 +611,7 @@ function matchesToCandidates(payload, serviceBase) {
         typeDescription: m.typeDescription || m.type || "",
         source: m.source || m.provider || "",
         serviceBase,
-        matchBonus: payload?.isMatched ? 25 : 10,
+        matchBonus: payload?.isMatched ? 65 : 10,
         episodes: []
       });
     }
@@ -512,13 +647,61 @@ async function hydrateAnimesViaBangumi(apiBase, rawAnimes, settings) {
   }
   return out;
 }
+function pickBestRankedCandidate(candidates, target, settings) {
+  if (!Array.isArray(candidates) || !candidates.length) {
+    return { best: null, ranked: [] };
+  }
+  const ranked = rankAnimeCandidates(candidates, target, {
+    preferredPlatform: settings?.preferredPlatform
+  });
+  const hasPickableEpisode = (c) => Boolean(pickEpisode(c, target));
+  const strictBest = ranked.find((c) => {
+    const seasonMismatch = target.seasonNumber > 0 && c.seasonNumber > 0 && c.seasonNumber !== target.seasonNumber;
+    return c.score >= MIN_MATCH_SCORE && !seasonMismatch && hasPickableEpisode(c);
+  });
+  if (strictBest) return { best: strictBest, ranked };
+  const absBest = ranked.find((c) => {
+    const seasonMismatch = target.seasonNumber > 0 && c.seasonNumber > 0 && c.seasonNumber !== target.seasonNumber && !isContinuousAbsoluteMatch(c, target);
+    return c.score >= MIN_MATCH_SCORE && !seasonMismatch && hasPickableEpisode(c);
+  });
+  return { best: absBest || null, ranked };
+}
+function buildSearchKeywords(target) {
+  const raw = target.itemType === "Video" ? [target.title, ...Array.isArray(target.altTitles) ? target.altTitles : [], target.originalTitle, cleanFileNameTitle(target.fileName)] : [target.title, target.originalTitle, cleanFileNameTitle(target.fileName)];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    const trimmed = String(item || "").trim();
+    const norm = normalizeTitle(trimmed);
+    if (!trimmed || !norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(trimmed);
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+function buildMatchFileNames(target) {
+  const out = [];
+  const ep = Number(target.episodeNumber) || 0;
+  const season = Number(target.seasonNumber) || 0;
+  if (target.title && ep > 0 && (season > 1 && ep > 24 || hasCjk(target.title) && !hasCjk(target.fileName))) {
+    out.push(`${target.title} S01E${ep}.mkv`);
+  }
+  if (target.fileName && !out.includes(target.fileName)) {
+    out.push(target.fileName);
+  }
+  return out.slice(0, 2);
+}
 async function searchSingleV2Endpoint(serviceUrl, settings, target) {
   const apiBase = resolveApiBase(serviceUrl);
   if (!apiBase) return { candidates: [], hadUpstreamError: false };
-  const keyword = String(target.title || target.originalTitle || "").trim();
+  const keywords = buildSearchKeywords(target);
   const collected = [];
   let hadUpstreamError = false;
-  if (keyword) {
+  for (let kwIdx = 0; kwIdx < keywords.length; kwIdx++) {
+    if (collected.length > 0 || hadUpstreamError) break;
+    if (kwIdx > 0 && remainingBudgetMs(4e3) < 6e3) break;
+    const keyword = keywords[kwIdx];
     let needBangumiFallback = false;
     let data = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -582,28 +765,38 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
       }
     }
   }
-  if (!collected.length && !hadUpstreamError && target.fileName) {
-    try {
-      const matchData = await fetchJson(`${apiBase}/match`, settings, {
-        method: "POST",
-        body: {
-          fileName: target.fileName,
-          fileHash: "00000000000000000000000000000000",
-          fileSize: 0,
-          videoDuration: target.durationSeconds || 0,
-          matchMode: "hashAndFileName"
-        },
-        timeoutMs: 6e3
-      });
-      collected.push(...matchesToCandidates(matchData, apiBase));
-    } catch (err) {
-      hadUpstreamError = true;
-      logWarn("danmaku match failed", {
-        mediaId: target.mediaId,
-        apiBase,
-        fileName: target.fileName,
-        error: String(err?.message || err)
-      });
+  const matchFileNames = buildMatchFileNames(target);
+  if (!pickBestRankedCandidate(collected, target, settings).best && !hadUpstreamError && matchFileNames.length) {
+    for (const mf of matchFileNames) {
+      const matchBudget = remainingBudgetMs(2500);
+      if (matchBudget < 4e3) break;
+      try {
+        const matchData = await fetchJson(`${apiBase}/match`, settings, {
+          method: "POST",
+          body: {
+            fileName: mf,
+            fileHash: "00000000000000000000000000000000",
+            fileSize: 0,
+            videoDuration: target.durationSeconds || 0,
+            matchMode: "hashAndFileName"
+          },
+          timeoutMs: Math.min(14e3, Math.max(5e3, matchBudget))
+        });
+        const matched = matchesToCandidates(matchData, apiBase);
+        if (matched.length) {
+          collected.push(...matched);
+          if (pickBestRankedCandidate(collected, target, settings).best) break;
+        }
+      } catch (err) {
+        if (!collected.length) hadUpstreamError = true;
+        logWarn("danmaku match failed", {
+          mediaId: target.mediaId,
+          apiBase,
+          fileName: mf,
+          error: String(err?.message || err)
+        });
+        break;
+      }
     }
   }
   return { candidates: collected, hadUpstreamError };
@@ -611,27 +804,69 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
 async function resolveTarget(mediaId) {
   const item = host.ext.media.get(mediaId);
   if (!item) return null;
+  const itemType = String(item.itemType || "Movie");
+  const fileName = fileBaseName(item.path);
   let series = null;
-  if (item.itemType === "Episode" && item.seriesId) {
+  if (itemType === "Episode" && item.seriesId) {
     try {
       series = host.ext.media.get(item.seriesId);
     } catch {
     }
   }
-  const title = item.itemType === "Episode" ? String(series?.title || item.seriesTitle || item.title || "").trim() : String(item.title || "").trim();
-  const originalTitle = item.itemType === "Episode" ? String(series?.originalTitle || item.originalTitle || "").trim() : String(item.originalTitle || "").trim();
+  let title = itemType === "Episode" ? String(series?.title || item.seriesTitle || item.title || "").trim() : String(item.title || "").trim();
+  let originalTitle = itemType === "Episode" ? String(series?.originalTitle || item.originalTitle || "").trim() : String(item.originalTitle || "").trim();
+  let year = extractYear(series || item);
+  let seasonNumber = Number(item.seasonNumber) || 0;
+  let episodeNumber = Number(item.episodeNumber) || 0;
+  const altTitles = [];
+  if (itemType === "Video" || !item.tmdbId && !item.seriesId && itemType !== "Movie" && !episodeNumber) {
+    let hints = parseVideoFileHints(item.path, fileName || title);
+    if (!hints.folderTitle && Number(item.parentId) > 0) {
+      try {
+        const parent = host.ext.media.get(Number(item.parentId));
+        if (parent?.itemType === "Directory" && parent?.title) {
+          const parentHints = parseVideoFileHints(`${parent.title}/${fileName || "video.mkv"}`, fileName || title);
+          if (parentHints.folderTitle) hints = { ...hints, folderTitle: parentHints.folderTitle };
+        }
+      } catch {
+      }
+    }
+    const rawStem = String(fileName || "").replace(/\.[^.]+$/, "").trim();
+    const isRawFileTitle = !title || title === fileName || title === rawStem;
+    const fileTitle = hints.cleanTitle || cleanFileNameTitle(title);
+    const folderTitle = hints.folderTitle;
+    if (itemType === "Video") {
+      if (!isRawFileTitle && title && title !== fileTitle) {
+        altTitles.push(title);
+      }
+      if (hasCjk(folderTitle) && !hasCjk(fileTitle)) {
+        title = folderTitle;
+        originalTitle = fileTitle || originalTitle;
+      } else {
+        title = (isRawFileTitle ? fileTitle : title) || folderTitle || title;
+        originalTitle = folderTitle && folderTitle !== title ? folderTitle : isRawFileTitle ? "" : originalTitle;
+      }
+      for (const candidateTitle of [folderTitle, fileTitle]) {
+        if (candidateTitle && !altTitles.includes(candidateTitle)) altTitles.push(candidateTitle);
+      }
+    }
+    if (!seasonNumber && hints.seasonNumber > 0) seasonNumber = hints.seasonNumber;
+    if (!episodeNumber && hints.episodeNumber > 0) episodeNumber = hints.episodeNumber;
+    if (!year && hints.year > 0) year = hints.year;
+  }
   return {
     mediaId: Number(item.id) || mediaId,
     seriesId: Number(item.seriesId) || 0,
-    itemType: String(item.itemType || "Movie"),
+    itemType,
     title,
     originalTitle,
-    year: extractYear(series || item),
-    seasonNumber: Number(item.seasonNumber) || 0,
-    episodeNumber: Number(item.episodeNumber) || 0,
+    ...altTitles.length ? { altTitles } : {},
+    year,
+    seasonNumber,
+    episodeNumber,
     episodeCount: Number(item.seasonEpisodeCount) || 0,
     tmdbId: String(item.topTmdbId || series?.tmdbId || item.tmdbId || ""),
-    fileName: fileBaseName(item.path),
+    fileName,
     durationSeconds: Number(item.durationSeconds) || 0
   };
 }
@@ -653,10 +888,16 @@ async function fetchDirectProtocolComments(mode, settings, target) {
   const text = await fetchText(url, settings);
   return normalizeCommentsPayload(text);
 }
+function hashString(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = (h * 33 ^ str.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
 async function resolveV2Candidate(settings, target, opts = {}) {
   const rev = Number(host.context?.settingsRevision) || 1;
   const scopeKey = target.seriesId > 0 ? `s${target.seriesId}:season${target.seasonNumber}` : `m${target.mediaId}`;
-  const cacheKey = `dm:search:rev${rev}:${scopeKey}`;
+  const metaKey = (target.seriesId > 0 ? [target.title, target.originalTitle, target.tmdbId, target.year, target.seasonNumber] : [target.itemType, target.title, target.originalTitle, target.tmdbId, target.year, target.fileName]).map((v) => String(v ?? "")).join("|");
+  const cacheKey = `dm:search:rev${rev}:${scopeKey}:${hashString(metaKey)}`;
   if (!opts.skipCache) {
     const cached = getCacheJson(cacheKey);
     if (cached && Array.isArray(cached.episodes)) {
@@ -680,19 +921,14 @@ async function resolveV2Candidate(settings, target, opts = {}) {
     });
     return { candidate: null, cacheKey, fromCache: false, upstreamFailed: hadUpstreamError };
   }
-  const ranked = rankAnimeCandidates(candidates, target, {
-    preferredPlatform: settings.preferredPlatform
-  });
-  const best = ranked.find((c) => {
-    const seasonMismatch = target.seasonNumber > 0 && c.seasonNumber > 0 && c.seasonNumber !== target.seasonNumber;
-    return c.score >= MIN_MATCH_SCORE && !seasonMismatch;
-  });
+  const { best, ranked } = pickBestRankedCandidate(candidates, target, settings);
   if (!best) {
     const top = ranked[0];
     logWarn("danmaku candidate below threshold", {
       mediaId: target.mediaId,
       title: target.title,
       seasonNumber: target.seasonNumber,
+      episodeNumber: target.episodeNumber,
       candidateCount: ranked.length,
       topTitle: top?.cleanTitle || top?.rawTitle || "",
       topScore: top?.score ?? 0,
@@ -706,6 +942,7 @@ async function resolveV2Candidate(settings, target, opts = {}) {
 }
 var COMMENT_CACHE_TTL_SEC = 6 * 60 * 60;
 var MAX_LARGE_DANMAKU_BYTES = 64 * 1024 * 1024;
+var SINGLE_SOURCE_COMMENT_TIMEOUT_MS = 36e3;
 function hashStringHex(str) {
   let h = 2166136261;
   const s = String(str || "");
@@ -726,7 +963,7 @@ function buildRawCommentCacheKey(cacheId) {
   const safeEp = String(cacheId || "").replace(/[^a-zA-Z0-9._-]/g, "_");
   return `dm:raw:rev${rev}:ep${safeEp}`;
 }
-function tryFetchLargeToCache(url, cacheId, settings, timeoutMs = 2e4) {
+function tryFetchLargeToCache(url, cacheId, settings, timeoutMs = SINGLE_SOURCE_COMMENT_TIMEOUT_MS) {
   if (typeof host?.cache?.fetchToCache !== "function" || !cacheId) return null;
   const key = buildRawCommentCacheKey(cacheId);
   const res = host.cache.fetchToCache({
@@ -785,27 +1022,37 @@ async function fetchEpisodeComments(candidate, episode, settings) {
     entries.push({ url: `${primaryBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`, base: primaryBase });
   }
   if (episode.url && primaryBase) {
-    entries.push({ url: `${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`, base: primaryBase });
+    entries.push({
+      url: `${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`,
+      base: primaryBase,
+      onlyOn404OfBase: episode.episodeId ? primaryBase : ""
+    });
   }
   if (fallbackBase && fallbackBase !== primaryBase) {
     if (episode.episodeId) {
       entries.push({ url: `${fallbackBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`, base: fallbackBase });
     }
     if (episode.url) {
-      entries.push({ url: `${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`, base: fallbackBase });
+      entries.push({
+        url: `${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`,
+        base: fallbackBase,
+        onlyOn404OfBase: episode.episodeId ? fallbackBase : ""
+      });
     }
   }
   const rateLimitedBases = /* @__PURE__ */ new Set();
+  const notFoundBases = /* @__PURE__ */ new Set();
   let sawRateLimit = false;
   for (let urlIdx = 0; urlIdx < entries.length; urlIdx++) {
-    const { url, base } = entries[urlIdx];
+    const { url, base, onlyOn404OfBase } = entries[urlIdx];
     if (base && rateLimitedBases.has(base)) continue;
-    const hasNextUrl = urlIdx + 1 < entries.length;
+    if (onlyOn404OfBase && !notFoundBases.has(onlyOn404OfBase)) continue;
+    const hasOtherBase = entries.slice(urlIdx + 1).some((e) => e.base !== base && (!e.onlyOn404OfBase || notFoundBases.has(e.onlyOn404OfBase)));
     if (canStreamToCache) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         const budget2 = remainingBudgetMs();
         if (budget2 < 2500) break;
-        const timeoutMs = hasNextUrl ? Math.min(2e4, Math.max(4e3, Math.floor(budget2 * 0.6))) : Math.min(2e4, budget2);
+        const timeoutMs = hasOtherBase ? Math.min(22e3, Math.max(4e3, Math.floor(budget2 * 0.6))) : Math.min(SINGLE_SOURCE_COMMENT_TIMEOUT_MS, budget2);
         try {
           const cached = tryFetchLargeToCache(url, epKey, settings, timeoutMs);
           if (cached) return { payload: cached, rateLimited: false };
@@ -823,7 +1070,11 @@ async function fetchEpisodeComments(candidate, episode, settings) {
             if (base) rateLimitedBases.add(base);
             break;
           }
-          if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs() >= (hasNextUrl ? 12e3 : 5e3)) {
+          if (/\bhttp 404\b/i.test(msg) || Number(err?.status) === 404) {
+            if (base) notFoundBases.add(base);
+            break;
+          }
+          if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs() >= (hasOtherBase ? 12e3 : 5e3)) {
             continue;
           }
           break;
@@ -846,6 +1097,8 @@ async function fetchEpisodeComments(candidate, episode, settings) {
       if (/\bhttp 429\b/i.test(msg) || Number(err?.status) === 429) {
         sawRateLimit = true;
         if (base) rateLimitedBases.add(base);
+      } else if (/\bhttp 404\b/i.test(msg) || Number(err?.status) === 404) {
+        if (base) notFoundBases.add(base);
       }
     }
   }
