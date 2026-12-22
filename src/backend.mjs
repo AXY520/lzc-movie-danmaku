@@ -15,7 +15,7 @@ import {
 
 const DEFAULT_SERVICE_URL = "https://danmaku.axy.asia/lazycat"
 const EMPTY_RESPONSE_BODY = JSON.stringify({ count: 0, comments: [] })
-const SEARCH_CACHE_TTL_SEC = 24 * 60 * 60
+const SEARCH_CACHE_TTL_SEC = 6 * 60 * 60
 const EMPTY_MATCH_CACHE_TTL_SEC = 5 * 60
 const MIN_MATCH_SCORE = 55
 
@@ -53,6 +53,27 @@ function putCacheJson(key, value, ttlSec = SEARCH_CACHE_TTL_SEC) {
   } catch {
     // cache write is best-effort
   }
+}
+
+function deleteCacheKey(key) {
+  if (!key) return
+  try {
+    host?.cache?.delete?.(key)
+  } catch {
+    // cache delete is best-effort
+  }
+}
+
+function remainingBudgetMs(reserveMs = 1500) {
+  const deadline = Number(host?.context?.deadlineMs || 0)
+  if (!deadline) return 45000
+  return Math.max(0, deadline - Date.now() - reserveMs)
+}
+
+function isTransientNetworkError(msg) {
+  return /tls handshake timeout|context deadline exceeded|client\.timeout|eof|connection reset|broken pipe|i\/o timeout|upstream returned http 50[234]|^http 50[234]$/i.test(
+    String(msg || "")
+  )
 }
 
 async function fetchJson(url, settings, init = {}) {
@@ -179,11 +200,37 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
 
   if (keyword) {
     let needBangumiFallback = false
-    try {
-      // Give primary /search/episodes most of the 30s QuickJS budget so cold upstream queries succeed on first try.
-      const data = await fetchJson(`${apiBase}/search/episodes?anime=${encodeURIComponent(keyword)}`, settings, {
-        timeoutMs: 22000,
-      })
+    let data = null
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const budget = remainingBudgetMs(2500)
+      const timeoutMs = attempt === 1 ? Math.min(22000, Math.max(5000, budget)) : Math.min(12000, budget)
+      if (timeoutMs < 3000) break
+      try {
+        data = await fetchJson(`${apiBase}/search/episodes?anime=${encodeURIComponent(keyword)}`, settings, {
+          timeoutMs,
+        })
+        break
+      } catch (err) {
+        const msg = String(err?.message || err)
+        logWarn("danmaku search/episodes failed", {
+          mediaId: target.mediaId,
+          apiBase,
+          keyword,
+          attempt,
+          error: msg,
+        })
+        const status = Number(err?.status || 0)
+        if (status === 404 || status === 405) {
+          needBangumiFallback = true
+          break
+        }
+        if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs(2500) >= 8000) {
+          continue
+        }
+        hadUpstreamError = true
+      }
+    }
+    if (data !== null) {
       const animes = extractAnimesList(data)
       if (animes.length && animes.every((a) => !Array.isArray(a?.episodes) || !a.episodes.length)) {
         collected.push(...(await hydrateAnimesViaBangumi(apiBase, animes, settings)))
@@ -194,20 +241,6 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
         }
       }
       if (!collected.length) needBangumiFallback = true
-    } catch (err) {
-      logWarn("danmaku search/episodes failed", {
-        mediaId: target.mediaId,
-        apiBase,
-        keyword,
-        error: String(err?.message || err),
-      })
-      const status = Number(err?.status || 0)
-      if (status === 404 || status === 405) {
-        needBangumiFallback = true
-      } else {
-        // Network timeout or 5xx on the primary endpoint: skip serial fallbacks so we don't hit the 30s ceiling.
-        hadUpstreamError = true
-      }
     }
 
     if (needBangumiFallback && !collected.length && !hadUpstreamError) {
@@ -316,16 +349,18 @@ async function fetchDirectProtocolComments(mode, settings, target) {
   return normalizeCommentsPayload(text)
 }
 
-async function resolveV2Candidate(settings, target) {
+async function resolveV2Candidate(settings, target, opts = {}) {
   const rev = Number(host.context?.settingsRevision) || 1
   const scopeKey = target.seriesId > 0
     ? `s${target.seriesId}:season${target.seasonNumber}`
     : `m${target.mediaId}`
   const cacheKey = `dm:search:rev${rev}:${scopeKey}`
 
-  const cached = getCacheJson(cacheKey)
-  if (cached && Array.isArray(cached.episodes)) {
-    return { candidate: cached, upstreamFailed: false }
+  if (!opts.skipCache) {
+    const cached = getCacheJson(cacheKey)
+    if (cached && Array.isArray(cached.episodes)) {
+      return { candidate: cached, cacheKey, fromCache: true, upstreamFailed: false }
+    }
   }
 
   let { candidates, hadUpstreamError } = await searchSingleV2Endpoint(settings.serviceUrl, settings, target)
@@ -343,7 +378,7 @@ async function resolveV2Candidate(settings, target) {
       serviceUrl: settings.serviceUrl,
       upstreamFailed: hadUpstreamError,
     })
-    return { candidate: null, upstreamFailed: hadUpstreamError }
+    return { candidate: null, cacheKey, fromCache: false, upstreamFailed: hadUpstreamError }
   }
 
   const ranked = rankAnimeCandidates(candidates, target, {
@@ -365,31 +400,42 @@ async function resolveV2Candidate(settings, target) {
       topSeason: top?.seasonNumber ?? 0,
       minScore: MIN_MATCH_SCORE,
     })
-    return { candidate: null, upstreamFailed: false }
+    return { candidate: null, cacheKey, fromCache: false, upstreamFailed: false }
   }
 
   putCacheJson(cacheKey, best, SEARCH_CACHE_TTL_SEC)
-  return { candidate: best, upstreamFailed: false }
+  return { candidate: best, cacheKey, fromCache: false, upstreamFailed: false }
 }
 
 const COMMENT_CACHE_TTL_SEC = 6 * 60 * 60
 const MAX_LARGE_DANMAKU_BYTES = 64 * 1024 * 1024
 
-function buildRawCommentCacheKey(episodeId) {
+function hashStringHex(str) {
+  let h = 0x811c9dc5
+  const s = String(str || "")
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return h.toString(16).padStart(8, "0")
+}
+
+function resolveEpisodeCacheId(episode) {
+  if (episode?.episodeId) return String(episode.episodeId)
+  const rawUrl = episode?.url || episode?.directUrl || ""
+  if (rawUrl) return `url_${hashStringHex(rawUrl)}`
+  return ""
+}
+
+function buildRawCommentCacheKey(cacheId) {
   const rev = Number(host.context?.settingsRevision) || 1
-  const safeEp = String(episodeId || "").replace(/[^a-zA-Z0-9._-]/g, "_")
+  const safeEp = String(cacheId || "").replace(/[^a-zA-Z0-9._-]/g, "_")
   return `dm:raw:rev${rev}:ep${safeEp}`
 }
 
-function remainingBudgetMs(reserveMs = 1500) {
-  const deadline = Number(host?.context?.deadlineMs || 0)
-  if (!deadline) return 45000
-  return Math.max(0, deadline - Date.now() - reserveMs)
-}
-
-function tryFetchLargeToCache(url, episodeId, settings, timeoutMs = 20000) {
-  if (typeof host?.cache?.fetchToCache !== "function" || !episodeId) return null
-  const key = buildRawCommentCacheKey(episodeId)
+function tryFetchLargeToCache(url, cacheId, settings, timeoutMs = 20000) {
+  if (typeof host?.cache?.fetchToCache !== "function" || !cacheId) return null
+  const key = buildRawCommentCacheKey(cacheId)
   const res = host.cache.fetchToCache({
     url,
     method: "GET",
@@ -416,14 +462,8 @@ function tryFetchLargeToCache(url, episodeId, settings, timeoutMs = 20000) {
   }
 }
 
-function isTransientNetworkError(msg) {
-  return /tls handshake timeout|context deadline exceeded|client\.timeout|eof|connection reset|broken pipe|i\/o timeout|upstream returned http 50[234]/i.test(
-    String(msg || "")
-  )
-}
-
 async function fetchEpisodeComments(candidate, episode, settings) {
-  const epKey = episode.episodeId || ""
+  const epKey = resolveEpisodeCacheId(episode)
   const canStreamToCache = Boolean(epKey && typeof host?.cache?.fetchToCache === "function")
   if (canStreamToCache) {
     try {
@@ -431,11 +471,14 @@ async function fetchEpisodeComments(candidate, episode, settings) {
       const hit = host.kv.get(rawKey, { scope: "user" })
       if (hit?.found) {
         return {
-          kind: "cacheFile",
-          key: rawKey,
-          contentType: "application/json; charset=utf-8",
-          _size: Number(hit.value?.size || 0),
-          _cached: true,
+          payload: {
+            kind: "cacheFile",
+            key: rawKey,
+            contentType: "application/json; charset=utf-8",
+            _size: Number(hit.value?.size || 0),
+            _cached: true,
+          },
+          rateLimited: false,
         }
       }
     } catch {
@@ -443,39 +486,45 @@ async function fetchEpisodeComments(candidate, episode, settings) {
     }
   }
 
-  const urls = []
+  const entries = []
   const primaryBase = candidate.serviceBase || resolveApiBase(settings.serviceUrl)
   const fallbackBase = resolveApiBase(settings.fallbackServiceUrl)
 
   if (episode.directUrl) {
-    urls.push(episode.directUrl)
+    entries.push({ url: episode.directUrl, base: "" })
   }
   if (episode.episodeId && primaryBase) {
-    urls.push(`${primaryBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`)
-  } else if (episode.url && primaryBase) {
-    urls.push(`${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`)
+    entries.push({ url: `${primaryBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`, base: primaryBase })
+  }
+  if (episode.url && primaryBase) {
+    entries.push({ url: `${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`, base: primaryBase })
   }
   if (fallbackBase && fallbackBase !== primaryBase) {
     if (episode.episodeId) {
-      urls.push(`${fallbackBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`)
-    } else if (episode.url) {
-      urls.push(`${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`)
+      entries.push({ url: `${fallbackBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`, base: fallbackBase })
+    }
+    if (episode.url) {
+      entries.push({ url: `${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`, base: fallbackBase })
     }
   }
 
-  for (let urlIdx = 0; urlIdx < urls.length; urlIdx++) {
-    const url = urls[urlIdx]
-    const hasNextUrl = urlIdx + 1 < urls.length
+  const rateLimitedBases = new Set()
+  let sawRateLimit = false
+
+  for (let urlIdx = 0; urlIdx < entries.length; urlIdx++) {
+    const { url, base } = entries[urlIdx]
+    if (base && rateLimitedBases.has(base)) continue
+    const hasNextUrl = urlIdx + 1 < entries.length
     if (canStreamToCache) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         const budget = remainingBudgetMs()
         if (budget < 2500) break
         const timeoutMs = hasNextUrl
-          ? Math.min(15000, Math.max(4000, Math.floor(budget * 0.55)))
+          ? Math.min(20000, Math.max(4000, Math.floor(budget * 0.6)))
           : Math.min(20000, budget)
         try {
           const cached = tryFetchLargeToCache(url, epKey, settings, timeoutMs)
-          if (cached) return cached
+          if (cached) return { payload: cached, rateLimited: false }
         } catch (err) {
           const msg = String(err?.message || err)
           logWarn("danmaku comment fetchToCache failed", {
@@ -485,6 +534,11 @@ async function fetchEpisodeComments(candidate, episode, settings) {
             timeoutMs,
             error: msg,
           })
+          if (/\bhttp 429\b/i.test(msg) || Number(err?.status) === 429) {
+            sawRateLimit = true
+            if (base) rateLimitedBases.add(base)
+            break
+          }
           if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs() >= (hasNextUrl ? 12000 : 5000)) {
             continue
           }
@@ -498,16 +552,21 @@ async function fetchEpisodeComments(candidate, episode, settings) {
     if (budget < 2500) break
     try {
       const text = await fetchText(url, settings, Math.min(15000, budget))
-      return normalizeCommentsPayload(text)
+      return { payload: normalizeCommentsPayload(text), rateLimited: false }
     } catch (err) {
+      const msg = String(err?.message || err)
       logWarn("danmaku comment url failed", {
         episodeId: epKey,
         url,
-        error: String(err?.message || err),
+        error: msg,
       })
+      if (/\bhttp 429\b/i.test(msg) || Number(err?.status) === 429) {
+        sawRateLimit = true
+        if (base) rateLimitedBases.add(base)
+      }
     }
   }
-  return null
+  return { payload: null, rateLimited: sawRateLimit }
 }
 
 export default {
@@ -545,7 +604,7 @@ export default {
           return jsonResponse(direct || EMPTY_RESPONSE_BODY)
         }
 
-        const { candidate, upstreamFailed } = await resolveV2Candidate(settings, target)
+        let { candidate, cacheKey, fromCache, upstreamFailed } = await resolveV2Candidate(settings, target)
         if (!candidate) {
           if (upstreamFailed) {
             return errorResponse(504, "danmaku upstream timeout or error")
@@ -553,8 +612,24 @@ export default {
           return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC })
         }
 
-        const animeTitle = candidate.cleanTitle || candidate.rawTitle || ""
-        const episode = pickEpisode(candidate, target)
+        let animeTitle = candidate.cleanTitle || candidate.rawTitle || ""
+        let episode = pickEpisode(candidate, target)
+        if (!episode && fromCache && cacheKey) {
+          deleteCacheKey(cacheKey)
+          const refreshed = await resolveV2Candidate(settings, target, { skipCache: true })
+          candidate = refreshed.candidate
+          cacheKey = refreshed.cacheKey
+          fromCache = false
+          upstreamFailed = refreshed.upstreamFailed
+          if (!candidate) {
+            if (upstreamFailed) {
+              return errorResponse(504, "danmaku upstream timeout or error")
+            }
+            return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC })
+          }
+          animeTitle = candidate.cleanTitle || candidate.rawTitle || ""
+          episode = pickEpisode(candidate, target)
+        }
         if (!episode) {
           logWarn("danmaku episode not found", {
             mediaId,
@@ -566,15 +641,41 @@ export default {
           return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC })
         }
 
-        const payload = await fetchEpisodeComments(candidate, episode, settings)
+        let { payload, rateLimited } = await fetchEpisodeComments(candidate, episode, settings)
+        if (!payload && !rateLimited && fromCache && cacheKey && remainingBudgetMs() >= 6000) {
+          logInfo("danmaku cached candidate failed, refreshing search", {
+            mediaId,
+            title: target.title,
+            staleEpisodeId: episode.episodeId || "",
+          })
+          deleteCacheKey(cacheKey)
+          const refreshed = await resolveV2Candidate(settings, target, { skipCache: true })
+          if (refreshed.candidate) {
+            candidate = refreshed.candidate
+            animeTitle = candidate.cleanTitle || candidate.rawTitle || ""
+            const refreshedEpisode = pickEpisode(candidate, target)
+            if (refreshedEpisode) {
+              episode = refreshedEpisode
+              const retried = await fetchEpisodeComments(candidate, episode, settings)
+              payload = retried.payload
+              rateLimited = retried.rateLimited
+            }
+          } else if (!refreshed.upstreamFailed) {
+            return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC })
+          }
+        }
         if (!payload) {
           logWarn("danmaku comment fetch empty", {
             mediaId,
             title: target.title,
             animeTitle,
             episodeId: episode.episodeId || "",
+            rateLimited,
             elapsedMs: Date.now() - startedAt,
           })
+          if (rateLimited) {
+            return errorResponse(429, "danmaku upstream rate limited")
+          }
           return errorResponse(504, "danmaku comment fetch failed")
         }
         if (payload.kind === "cacheFile") {
