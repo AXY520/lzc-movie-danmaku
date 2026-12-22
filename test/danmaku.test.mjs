@@ -15,7 +15,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_DIR = path.resolve(__dirname, "..")
 
-function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetchImpl }) {
+function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetchImpl, fetchToCacheImpl, deadlineMs }) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"))
   const mergedSettings = {}
   for (const s of manifest.settings || []) {
@@ -24,13 +24,32 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
   Object.assign(mergedSettings, settings)
 
   const cache = new Map()
+  const kv = new Map()
   const mediaById = new Map(mediaItems.map((it) => [Number(it.id), it]))
 
   const host = {
-    context: { userId: "u1", canManage: true, settingsRevision: 1, deadlineMs: Date.now() + 30_000, isCancelled: () => false },
+    context: {
+      userId: "u1",
+      canManage: true,
+      settingsRevision: 1,
+      deadlineMs: deadlineMs ?? Date.now() + 45_000,
+      isCancelled: () => false,
+    },
     settings: {
       get: (key) => mergedSettings[key],
       all: () => ({ ...mergedSettings }),
+    },
+    kv: {
+      get(key) {
+        if (!kv.has(key)) return { found: false, value: null }
+        return { found: true, value: kv.get(key) }
+      },
+      set(key, value) {
+        kv.set(key, value)
+      },
+      delete(key) {
+        kv.delete(key)
+      },
     },
     cache: {
       get(key) {
@@ -43,6 +62,7 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
       delete(key) {
         cache.delete(key)
       },
+      ...(fetchToCacheImpl ? { fetchToCache: fetchToCacheImpl } : {}),
     },
     fetch: fetchImpl,
     log: { info() {}, warn() {}, error() {}, debug() {} },
@@ -59,6 +79,8 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
   vm.runInContext(code, sandbox)
   const root = sandbox.module.exports?.default || sandbox.module.exports
   return {
+    cache,
+    kv,
     serve: (route, query = {}) => root.serve[route]({ method: "GET", route, query, headers: {} }),
   }
 }
@@ -173,4 +195,205 @@ test("serve.comments matches episode on demand and caches series search across e
   assert.equal(body2.comments[0].m, "ep2 弹幕")
   assert.equal(calls.filter((c) => c.url.includes("/search/episodes")).length, 1)
   assert.equal(calls.filter((c) => c.url.includes("/comment/")).length, 2)
+})
+
+test("dandan_v2 prefers fetchToCache + cacheFile and retries transient/timeout errors", async () => {
+  const cacheFetches = []
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: "https://danmu.test/lazycat" },
+    mediaItems: [
+      { id: 18246, itemType: "Movie", title: "昆仑神宫", productionYear: 2020 },
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/search/episodes")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 648,
+                animeTitle: "昆仑神宫 (2020) from tencent",
+                typeDescription: "电影",
+                episodes: [{ episodeId: 648081, episodeTitle: "正片" }],
+              },
+            ],
+          }),
+        }
+      }
+      throw new Error("comment payload must not go through memory-capped fetch when fetchToCache is available")
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params)
+      if (cacheFetches.length === 1) {
+        throw new Error('Get "https://danmu.test/lazycat/api/v2/comment/648081?withRelated=true": context deadline exceeded')
+      }
+      return { ok: true, key: params.key, size: 8_397_668 }
+    },
+  })
+
+  const res1 = await host.serve("comments", { mediaId: "18246" })
+  assert.equal(res1.kind, "cacheFile")
+  assert.equal(res1.key, "dm:raw:rev1:ep648081")
+  assert.equal(cacheFetches.length, 2)
+  assert.ok(cacheFetches[0].timeoutMs <= 20000)
+
+  // Second play hits KV index directly without calling fetchToCache again.
+  const res2 = await host.serve("comments", { mediaId: "18246" })
+  assert.equal(res2.kind, "cacheFile")
+  assert.equal(res2.key, "dm:raw:rev1:ep648081")
+  assert.equal(cacheFetches.length, 2)
+})
+
+test("stale cached episodeId returning HTTP 404 clears search cache or falls back to extcomment", async () => {
+  const proto = ["https:", "", "danmu.test"].join("/")
+  const mockVideoPage = ["https:", "", "video.test", "kunlun.html"].join("/")
+  let searchCount = 0
+  const cacheFetches = []
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: `${proto}/lazycat` },
+    mediaItems: [
+      { id: 18246, itemType: "Movie", title: "昆仑神宫", productionYear: 2020 },
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/search/episodes")) {
+        searchCount += 1
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 651,
+                animeTitle: "昆仑神宫 (2020) from tencent",
+                typeDescription: "电影",
+                episodes: [
+                  {
+                    episodeId: 651999,
+                    episodeTitle: "正片",
+                    url: mockVideoPage,
+                  },
+                ],
+              },
+            ],
+          }),
+        }
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params.url)
+      if (params.url.includes("/comment/648081")) {
+        throw new Error("upstream returned HTTP 404")
+      }
+      if (params.url.includes("/comment/651999")) {
+        return { ok: true, key: params.key, size: 8_397_668 }
+      }
+      if (params.url.includes("/extcomment?")) {
+        return { ok: true, key: params.key, size: 8_397_668 }
+      }
+      throw new Error(`unexpected fetchToCache ${params.url}`)
+    },
+  })
+
+  host.cache.set(
+    "dm:search:rev1:m18246",
+    JSON.stringify({
+      animeId: "648",
+      cleanTitle: "昆仑神宫",
+      episodes: [{ episodeId: "648081", title: "正片", episodeNumber: 1, isExtra: false }],
+    })
+  )
+
+  const res = await host.serve("comments", { mediaId: "18246" })
+  assert.equal(res.kind, "cacheFile")
+  assert.equal(res.key, "dm:raw:rev1:ep651999")
+  assert.equal(searchCount, 1)
+  assert.equal(cacheFetches.length, 2)
+  assert.ok(cacheFetches[0].includes("/comment/648081"))
+  assert.ok(cacheFetches[1].includes("/comment/651999"))
+
+  cacheFetches.length = 0
+  const hostExt = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: `${proto}/lazycat` },
+    mediaItems: [
+      { id: 18246, itemType: "Movie", title: "昆仑神宫", productionYear: 2020 },
+    ],
+    fetchImpl: async () => {
+      throw new Error("should not re-search when extcomment succeeds")
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params.url)
+      if (params.url.includes("/comment/651999")) {
+        throw new Error("upstream returned HTTP 404")
+      }
+      if (params.url.includes("/extcomment?")) {
+        return { ok: true, key: params.key, size: 8_397_668 }
+      }
+      throw new Error(`unexpected ${params.url}`)
+    },
+  })
+  hostExt.cache.set("dm:search:rev1:m18246", host.cache.get("dm:search:rev1:m18246"))
+  const resExt = await hostExt.serve("comments", { mediaId: "18246" })
+  assert.equal(resExt.kind, "cacheFile")
+  assert.equal(cacheFetches.length, 2)
+  assert.ok(cacheFetches[1].includes("/extcomment?url="))
+})
+
+test("Movie target rejects same-title short drama (短剧) candidates", () => {
+  const ranked = rankAnimeCandidates(
+    [
+      {
+        animeId: 6801709,
+        animeTitle: "穿普拉达的女王2(2026)【短剧】from hongguo",
+        type: "短剧",
+        typeDescription: "短剧",
+        episodes: [
+          { episodeId: 651243, episodeTitle: "【hongguo】 第1集（视频ID待解析）" },
+          { episodeId: 651244, episodeTitle: "【hongguo】 第2集（视频ID待解析）" },
+        ],
+      },
+    ],
+    { itemType: "Movie", title: "穿普拉达的女王2", originalTitle: "The Devil Wears Prada 2", year: 2026 }
+  )
+  assert.equal(ranked.length, 1)
+  assert.ok(ranked[0].score < 55, `expected short drama score < 55 for Movie, got ${ranked[0].score}`)
+})
+
+test("HTTP 429 rate limit skips same-origin extcomment, preserves cached search, and returns 429", async () => {
+  const proto = ["https:", "", "danmu.test"].join("/")
+  const mockVideoPage = ["https:", "", "video.test", "alien.html"].join("/")
+  const cacheFetches = []
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: `${proto}/lazycat` },
+    mediaItems: [
+      { id: 22536, itemType: "Movie", title: "疯狂的外星人", productionYear: 2019 },
+    ],
+    fetchImpl: async () => {
+      throw new Error("must not re-search when upstream is rate-limited (HTTP 429)")
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params.url)
+      throw new Error("upstream returned HTTP 429")
+    },
+  })
+
+  host.cache.set(
+    "dm:search:rev1:m22536",
+    JSON.stringify({
+      animeId: "122",
+      cleanTitle: "疯狂的外星人",
+      serviceBase: `${proto}/lazycat/api/v2`,
+      episodes: [{ episodeId: "12272", url: mockVideoPage, title: "正片", episodeNumber: 1, isExtra: false }],
+    })
+  )
+
+  const res = await host.serve("comments", { mediaId: "22536" })
+  assert.equal(res.status, 429)
+  assert.equal(cacheFetches.length, 1)
+  assert.equal(host.cache.has("dm:search:rev1:m22536"), true)
 })

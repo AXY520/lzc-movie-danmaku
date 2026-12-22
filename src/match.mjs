@@ -267,8 +267,10 @@ export function rankAnimeCandidates(rawList, target = {}, options = {}) {
     }
 
     const isCandMovie = cand.category.includes("电影") || cand.category.toLowerCase() === "movie"
+    const isCandShortDrama = /(?:短剧|微短剧)/.test(cand.category)
     if (isMovie) {
       if (isCandMovie) score += 30
+      if (isCandShortDrama) score -= 150
       if (cand.episodeCount === 1) score += 20
       else if (cand.episodeCount > 3) score -= 55
     } else {
