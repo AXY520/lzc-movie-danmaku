@@ -1,13 +1,18 @@
 import {
   appendQueryParam,
   buildAuthHeaders,
+  cleanFileNameTitle,
   detectEffectiveApiMode,
   extractYear,
   fileBaseName,
+  hasCjk,
   interpolateTemplateUrl,
+  isContinuousAbsoluteMatch,
   isHttpUrl,
   normalizeCommentsPayload,
+  normalizeTitle,
   parseAnimeCandidate,
+  parseVideoFileHints,
   pickEpisode,
   rankAnimeCandidates,
   resolveApiBase,
@@ -151,7 +156,7 @@ function matchesToCandidates(payload, serviceBase) {
         typeDescription: m.typeDescription || m.type || "",
         source: m.source || m.provider || "",
         serviceBase,
-        matchBonus: payload?.isMatched ? 25 : 10,
+        matchBonus: payload?.isMatched ? 65 : 10,
         episodes: [],
       })
     }
@@ -190,15 +195,78 @@ async function hydrateAnimesViaBangumi(apiBase, rawAnimes, settings) {
   return out
 }
 
+function pickBestRankedCandidate(candidates, target, settings) {
+  if (!Array.isArray(candidates) || !candidates.length) {
+    return { best: null, ranked: [] }
+  }
+  const ranked = rankAnimeCandidates(candidates, target, {
+    preferredPlatform: settings?.preferredPlatform,
+  })
+  const hasPickableEpisode = (c) => Boolean(pickEpisode(c, target))
+  const strictBest = ranked.find((c) => {
+    const seasonMismatch = target.seasonNumber > 0 && c.seasonNumber > 0 && c.seasonNumber !== target.seasonNumber
+    return c.score >= MIN_MATCH_SCORE && !seasonMismatch && hasPickableEpisode(c)
+  })
+  if (strictBest) return { best: strictBest, ranked }
+
+  const absBest = ranked.find((c) => {
+    const seasonMismatch =
+      target.seasonNumber > 0 &&
+      c.seasonNumber > 0 &&
+      c.seasonNumber !== target.seasonNumber &&
+      !isContinuousAbsoluteMatch(c, target)
+    return c.score >= MIN_MATCH_SCORE && !seasonMismatch && hasPickableEpisode(c)
+  })
+  return { best: absBest || null, ranked }
+}
+
+function buildSearchKeywords(target) {
+  const raw =
+    target.itemType === "Video"
+      ? [target.title, ...(Array.isArray(target.altTitles) ? target.altTitles : []), target.originalTitle, cleanFileNameTitle(target.fileName)]
+      : [target.title, target.originalTitle, cleanFileNameTitle(target.fileName)]
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const trimmed = String(item || "").trim()
+    const norm = normalizeTitle(trimmed)
+    if (!trimmed || !norm || seen.has(norm)) continue
+    seen.add(norm)
+    out.push(trimmed)
+    if (out.length >= 2) break
+  }
+  return out
+}
+
+function buildMatchFileNames(target) {
+  const out = []
+  const ep = Number(target.episodeNumber) || 0
+  const season = Number(target.seasonNumber) || 0
+  if (
+    target.title &&
+    ep > 0 &&
+    ((season > 1 && ep > 24) || (hasCjk(target.title) && !hasCjk(target.fileName)))
+  ) {
+    out.push(`${target.title} S01E${ep}.mkv`)
+  }
+  if (target.fileName && !out.includes(target.fileName)) {
+    out.push(target.fileName)
+  }
+  return out.slice(0, 2)
+}
+
 async function searchSingleV2Endpoint(serviceUrl, settings, target) {
   const apiBase = resolveApiBase(serviceUrl)
   if (!apiBase) return { candidates: [], hadUpstreamError: false }
 
-  const keyword = String(target.title || target.originalTitle || "").trim()
+  const keywords = buildSearchKeywords(target)
   const collected = []
   let hadUpstreamError = false
 
-  if (keyword) {
+  for (let kwIdx = 0; kwIdx < keywords.length; kwIdx++) {
+    if (collected.length > 0 || hadUpstreamError) break
+    if (kwIdx > 0 && remainingBudgetMs(4000) < 6000) break
+    const keyword = keywords[kwIdx]
     let needBangumiFallback = false
     let data = null
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -264,28 +332,38 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
     }
   }
 
-  if (!collected.length && !hadUpstreamError && target.fileName) {
-    try {
-      const matchData = await fetchJson(`${apiBase}/match`, settings, {
-        method: "POST",
-        body: {
-          fileName: target.fileName,
-          fileHash: "00000000000000000000000000000000",
-          fileSize: 0,
-          videoDuration: target.durationSeconds || 0,
-          matchMode: "hashAndFileName",
-        },
-        timeoutMs: 6000,
-      })
-      collected.push(...matchesToCandidates(matchData, apiBase))
-    } catch (err) {
-      hadUpstreamError = true
-      logWarn("danmaku match failed", {
-        mediaId: target.mediaId,
-        apiBase,
-        fileName: target.fileName,
-        error: String(err?.message || err),
-      })
+  const matchFileNames = buildMatchFileNames(target)
+  if (!pickBestRankedCandidate(collected, target, settings).best && !hadUpstreamError && matchFileNames.length) {
+    for (const mf of matchFileNames) {
+      const matchBudget = remainingBudgetMs(2500)
+      if (matchBudget < 4000) break
+      try {
+        const matchData = await fetchJson(`${apiBase}/match`, settings, {
+          method: "POST",
+          body: {
+            fileName: mf,
+            fileHash: "00000000000000000000000000000000",
+            fileSize: 0,
+            videoDuration: target.durationSeconds || 0,
+            matchMode: "hashAndFileName",
+          },
+          timeoutMs: Math.min(14000, Math.max(5000, matchBudget)),
+        })
+        const matched = matchesToCandidates(matchData, apiBase)
+        if (matched.length) {
+          collected.push(...matched)
+          if (pickBestRankedCandidate(collected, target, settings).best) break
+        }
+      } catch (err) {
+        if (!collected.length) hadUpstreamError = true
+        logWarn("danmaku match failed", {
+          mediaId: target.mediaId,
+          apiBase,
+          fileName: mf,
+          error: String(err?.message || err),
+        })
+        break
+      }
     }
   }
 
@@ -296,8 +374,11 @@ async function resolveTarget(mediaId) {
   const item = host.ext.media.get(mediaId)
   if (!item) return null
 
+  const itemType = String(item.itemType || "Movie")
+  const fileName = fileBaseName(item.path)
+
   let series = null
-  if (item.itemType === "Episode" && item.seriesId) {
+  if (itemType === "Episode" && item.seriesId) {
     try {
       series = host.ext.media.get(item.seriesId)
     } catch {
@@ -305,25 +386,68 @@ async function resolveTarget(mediaId) {
     }
   }
 
-  const title = item.itemType === "Episode"
+  let title = itemType === "Episode"
     ? String(series?.title || item.seriesTitle || item.title || "").trim()
     : String(item.title || "").trim()
-  const originalTitle = item.itemType === "Episode"
+  let originalTitle = itemType === "Episode"
     ? String(series?.originalTitle || item.originalTitle || "").trim()
     : String(item.originalTitle || "").trim()
+  let year = extractYear(series || item)
+  let seasonNumber = Number(item.seasonNumber) || 0
+  let episodeNumber = Number(item.episodeNumber) || 0
+  const altTitles = []
+
+  if (itemType === "Video" || (!item.tmdbId && !item.seriesId && itemType !== "Movie" && !episodeNumber)) {
+    let hints = parseVideoFileHints(item.path, fileName || title)
+    if (!hints.folderTitle && Number(item.parentId) > 0) {
+      try {
+        const parent = host.ext.media.get(Number(item.parentId))
+        if (parent?.itemType === "Directory" && parent?.title) {
+          const parentHints = parseVideoFileHints(`${parent.title}/${fileName || "video.mkv"}`, fileName || title)
+          if (parentHints.folderTitle) hints = { ...hints, folderTitle: parentHints.folderTitle }
+        }
+      } catch {
+        // ignore parent directory lookup error
+      }
+    }
+    const rawStem = String(fileName || "").replace(/\.[^.]+$/, "").trim()
+    const isRawFileTitle = !title || title === fileName || title === rawStem
+    const fileTitle = hints.cleanTitle || cleanFileNameTitle(title)
+    const folderTitle = hints.folderTitle
+
+    if (itemType === "Video") {
+      if (!isRawFileTitle && title && title !== fileTitle) {
+        altTitles.push(title)
+      }
+      if (hasCjk(folderTitle) && !hasCjk(fileTitle)) {
+        title = folderTitle
+        originalTitle = fileTitle || originalTitle
+      } else {
+        title = (isRawFileTitle ? fileTitle : title) || folderTitle || title
+        originalTitle = folderTitle && folderTitle !== title ? folderTitle : (isRawFileTitle ? "" : originalTitle)
+      }
+      for (const candidateTitle of [folderTitle, fileTitle]) {
+        if (candidateTitle && !altTitles.includes(candidateTitle)) altTitles.push(candidateTitle)
+      }
+    }
+    if (!seasonNumber && hints.seasonNumber > 0) seasonNumber = hints.seasonNumber
+    if (!episodeNumber && hints.episodeNumber > 0) episodeNumber = hints.episodeNumber
+    if (!year && hints.year > 0) year = hints.year
+  }
 
   return {
     mediaId: Number(item.id) || mediaId,
     seriesId: Number(item.seriesId) || 0,
-    itemType: String(item.itemType || "Movie"),
+    itemType,
     title,
     originalTitle,
-    year: extractYear(series || item),
-    seasonNumber: Number(item.seasonNumber) || 0,
-    episodeNumber: Number(item.episodeNumber) || 0,
+    ...(altTitles.length ? { altTitles } : {}),
+    year,
+    seasonNumber,
+    episodeNumber,
     episodeCount: Number(item.seasonEpisodeCount) || 0,
     tmdbId: String(item.topTmdbId || series?.tmdbId || item.tmdbId || ""),
-    fileName: fileBaseName(item.path),
+    fileName,
     durationSeconds: Number(item.durationSeconds) || 0,
   }
 }
@@ -349,12 +473,24 @@ async function fetchDirectProtocolComments(mode, settings, target) {
   return normalizeCommentsPayload(text)
 }
 
+function hashString(str) {
+  let h = 5381
+  for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+
 async function resolveV2Candidate(settings, target, opts = {}) {
   const rev = Number(host.context?.settingsRevision) || 1
   const scopeKey = target.seriesId > 0
     ? `s${target.seriesId}:season${target.seasonNumber}`
     : `m${target.mediaId}`
-  const cacheKey = `dm:search:rev${rev}:${scopeKey}`
+  // Include metadata so a manual re-match (title/tmdbId change) never reuses a stale candidate.
+  const metaKey = (target.seriesId > 0
+    ? [target.title, target.originalTitle, target.tmdbId, target.year, target.seasonNumber]
+    : [target.itemType, target.title, target.originalTitle, target.tmdbId, target.year, target.fileName])
+    .map((v) => String(v ?? ""))
+    .join("|")
+  const cacheKey = `dm:search:rev${rev}:${scopeKey}:${hashString(metaKey)}`
 
   if (!opts.skipCache) {
     const cached = getCacheJson(cacheKey)
@@ -381,19 +517,14 @@ async function resolveV2Candidate(settings, target, opts = {}) {
     return { candidate: null, cacheKey, fromCache: false, upstreamFailed: hadUpstreamError }
   }
 
-  const ranked = rankAnimeCandidates(candidates, target, {
-    preferredPlatform: settings.preferredPlatform,
-  })
-  const best = ranked.find((c) => {
-    const seasonMismatch = target.seasonNumber > 0 && c.seasonNumber > 0 && c.seasonNumber !== target.seasonNumber
-    return c.score >= MIN_MATCH_SCORE && !seasonMismatch
-  })
+  const { best, ranked } = pickBestRankedCandidate(candidates, target, settings)
   if (!best) {
     const top = ranked[0]
     logWarn("danmaku candidate below threshold", {
       mediaId: target.mediaId,
       title: target.title,
       seasonNumber: target.seasonNumber,
+      episodeNumber: target.episodeNumber,
       candidateCount: ranked.length,
       topTitle: top?.cleanTitle || top?.rawTitle || "",
       topScore: top?.score ?? 0,
@@ -409,6 +540,7 @@ async function resolveV2Candidate(settings, target, opts = {}) {
 
 const COMMENT_CACHE_TTL_SEC = 6 * 60 * 60
 const MAX_LARGE_DANMAKU_BYTES = 64 * 1024 * 1024
+const SINGLE_SOURCE_COMMENT_TIMEOUT_MS = 36000
 
 function hashStringHex(str) {
   let h = 0x811c9dc5
@@ -433,7 +565,7 @@ function buildRawCommentCacheKey(cacheId) {
   return `dm:raw:rev${rev}:ep${safeEp}`
 }
 
-function tryFetchLargeToCache(url, cacheId, settings, timeoutMs = 20000) {
+function tryFetchLargeToCache(url, cacheId, settings, timeoutMs = SINGLE_SOURCE_COMMENT_TIMEOUT_MS) {
   if (typeof host?.cache?.fetchToCache !== "function" || !cacheId) return null
   const key = buildRawCommentCacheKey(cacheId)
   const res = host.cache.fetchToCache({
@@ -497,31 +629,43 @@ async function fetchEpisodeComments(candidate, episode, settings) {
     entries.push({ url: `${primaryBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`, base: primaryBase })
   }
   if (episode.url && primaryBase) {
-    entries.push({ url: `${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`, base: primaryBase })
+    entries.push({
+      url: `${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`,
+      base: primaryBase,
+      onlyOn404OfBase: episode.episodeId ? primaryBase : "",
+    })
   }
   if (fallbackBase && fallbackBase !== primaryBase) {
     if (episode.episodeId) {
       entries.push({ url: `${fallbackBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`, base: fallbackBase })
     }
     if (episode.url) {
-      entries.push({ url: `${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`, base: fallbackBase })
+      entries.push({
+        url: `${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`,
+        base: fallbackBase,
+        onlyOn404OfBase: episode.episodeId ? fallbackBase : "",
+      })
     }
   }
 
   const rateLimitedBases = new Set()
+  const notFoundBases = new Set()
   let sawRateLimit = false
 
   for (let urlIdx = 0; urlIdx < entries.length; urlIdx++) {
-    const { url, base } = entries[urlIdx]
+    const { url, base, onlyOn404OfBase } = entries[urlIdx]
     if (base && rateLimitedBases.has(base)) continue
-    const hasNextUrl = urlIdx + 1 < entries.length
+    if (onlyOn404OfBase && !notFoundBases.has(onlyOn404OfBase)) continue
+    const hasOtherBase = entries
+      .slice(urlIdx + 1)
+      .some((e) => e.base !== base && (!e.onlyOn404OfBase || notFoundBases.has(e.onlyOn404OfBase)))
     if (canStreamToCache) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         const budget = remainingBudgetMs()
         if (budget < 2500) break
-        const timeoutMs = hasNextUrl
-          ? Math.min(20000, Math.max(4000, Math.floor(budget * 0.6)))
-          : Math.min(20000, budget)
+        const timeoutMs = hasOtherBase
+          ? Math.min(22000, Math.max(4000, Math.floor(budget * 0.6)))
+          : Math.min(SINGLE_SOURCE_COMMENT_TIMEOUT_MS, budget)
         try {
           const cached = tryFetchLargeToCache(url, epKey, settings, timeoutMs)
           if (cached) return { payload: cached, rateLimited: false }
@@ -539,7 +683,11 @@ async function fetchEpisodeComments(candidate, episode, settings) {
             if (base) rateLimitedBases.add(base)
             break
           }
-          if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs() >= (hasNextUrl ? 12000 : 5000)) {
+          if (/\bhttp 404\b/i.test(msg) || Number(err?.status) === 404) {
+            if (base) notFoundBases.add(base)
+            break
+          }
+          if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs() >= (hasOtherBase ? 12000 : 5000)) {
             continue
           }
           break
@@ -563,6 +711,8 @@ async function fetchEpisodeComments(candidate, episode, settings) {
       if (/\bhttp 429\b/i.test(msg) || Number(err?.status) === 429) {
         sawRateLimit = true
         if (base) rateLimitedBases.add(base)
+      } else if (/\bhttp 404\b/i.test(msg) || Number(err?.status) === 404) {
+        if (base) notFoundBases.add(base)
       }
     }
   }

@@ -5,12 +5,24 @@ import test from "node:test"
 import { fileURLToPath } from "node:url"
 import vm from "node:vm"
 import {
+  cleanFileNameTitle,
   detectEffectiveApiMode,
   interpolateTemplateUrl,
   normalizeCommentsPayload,
+  parseVideoFileHints,
   pickEpisode,
   rankAnimeCandidates,
 } from "../src/match.mjs"
+
+function hashString(str) {
+  let h = 5381
+  for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+
+function movieSearchKey(id, title, year) {
+  return `dm:search:rev1:m${id}:${hashString(["Movie", title, "", "", year, ""].join("|"))}`
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_DIR = path.resolve(__dirname, "..")
@@ -237,7 +249,7 @@ test("dandan_v2 prefers fetchToCache + cacheFile and retries transient/timeout e
   assert.equal(res1.kind, "cacheFile")
   assert.equal(res1.key, "dm:raw:rev1:ep648081")
   assert.equal(cacheFetches.length, 2)
-  assert.ok(cacheFetches[0].timeoutMs <= 20000)
+  assert.ok(cacheFetches[0].timeoutMs >= 30000 && cacheFetches[0].timeoutMs <= 36000)
 
   // Second play hits KV index directly without calling fetchToCache again.
   const res2 = await host.serve("comments", { mediaId: "18246" })
@@ -299,7 +311,7 @@ test("stale cached episodeId returning HTTP 404 clears search cache or falls bac
   })
 
   host.cache.set(
-    "dm:search:rev1:m18246",
+    movieSearchKey(18246, "昆仑神宫", 2020),
     JSON.stringify({
       animeId: "648",
       cleanTitle: "昆仑神宫",
@@ -336,7 +348,7 @@ test("stale cached episodeId returning HTTP 404 clears search cache or falls bac
       throw new Error(`unexpected ${params.url}`)
     },
   })
-  hostExt.cache.set("dm:search:rev1:m18246", host.cache.get("dm:search:rev1:m18246"))
+  hostExt.cache.set(movieSearchKey(18246, "昆仑神宫", 2020), host.cache.get(movieSearchKey(18246, "昆仑神宫", 2020)))
   const resExt = await hostExt.serve("comments", { mediaId: "18246" })
   assert.equal(resExt.kind, "cacheFile")
   assert.equal(cacheFetches.length, 2)
@@ -383,7 +395,7 @@ test("HTTP 429 rate limit skips same-origin extcomment, preserves cached search,
   })
 
   host.cache.set(
-    "dm:search:rev1:m22536",
+    movieSearchKey(22536, "疯狂的外星人", 2019),
     JSON.stringify({
       animeId: "122",
       cleanTitle: "疯狂的外星人",
@@ -395,5 +407,170 @@ test("HTTP 429 rate limit skips same-origin extcomment, preserves cached search,
   const res = await host.serve("comments", { mediaId: "22536" })
   assert.equal(res.status, 429)
   assert.equal(cacheFetches.length, 1)
-  assert.equal(host.cache.has("dm:search:rev1:m22536"), true)
+  assert.equal(host.cache.has(movieSearchKey(22536, "疯狂的外星人", 2019)), true)
+})
+
+test("cleanFileNameTitle and parseVideoFileHints extract series, folder, and 4-digit episode metadata", () => {
+  assert.equal(cleanFileNameTitle("阳光姐妹淘.导演剪辑加长版.1080p.BD中字.mkv"), "阳光姐妹淘")
+  assert.equal(cleanFileNameTitle("The.Matrix.1999.1080p.BluRay.x264.mkv"), "The Matrix")
+  assert.equal(cleanFileNameTitle("[字幕组] 某电影 [1080p].mp4"), "某电影")
+  assert.equal(cleanFileNameTitle("One.Piece.S22E1111 - OPFansMaplesnow.1080P.mkv"), "One Piece")
+  assert.equal(cleanFileNameTitle("[SubsPlease] Sousou no Frieren - 05 (1080p).mkv"), "Sousou no Frieren")
+  assert.equal(cleanFileNameTitle(""), "")
+
+  const opHints = parseVideoFileHints(
+    "/.remotefs/zfang/Downloads/海贼王/One.Piece.S22E1111 - OPFansMaplesnow.1080P.mkv",
+    "One.Piece.S22E1111 - OPFansMaplesnow.1080P.mkv"
+  )
+  assert.deepEqual(opHints, {
+    cleanTitle: "One Piece",
+    folderTitle: "海贼王",
+    seasonNumber: 22,
+    episodeNumber: 1111,
+    year: 0,
+  })
+
+  const seasonDirHints = parseVideoFileHints(
+    "/.remotefs/ice/动漫/葬送的芙莉莲/Season 1/[SubsPlease] Sousou no Frieren - 05 (1080p).mkv"
+  )
+  assert.equal(seasonDirHints.folderTitle, "葬送的芙莉莲")
+  assert.equal(seasonDirHints.seasonNumber, 1)
+  assert.equal(seasonDirHints.episodeNumber, 5)
+
+  const rootHomeHints = parseVideoFileHints("/.remotefs/zfang/The.Matrix.1999.1080p.mkv")
+  assert.equal(rootHomeHints.folderTitle, "")
+  assert.equal(rootHomeHints.year, 1999)
+})
+
+test("unscraped Video with S22E1111 and Chinese parent folder resolves absolute episode without false extra or season mismatch", async () => {
+  const proto = ["https:", "", "danmu.test"].join("/")
+  const mockIqiyiUrl = ["https:", "", "video.test", "op1111.html"].join("/")
+  const searchUrls = []
+  const cacheFetches = []
+
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: `${proto}/lazycat` },
+    mediaItems: [
+      {
+        id: 1004,
+        parentId: 1048,
+        seriesId: 0,
+        itemType: "Video",
+        title: "One.Piece.S22E1111 - OPFansMaplesnow.1080P",
+        originalTitle: "One.Piece.S22E1111 - OPFansMaplesnow.1080P",
+        seasonNumber: 0,
+        episodeNumber: 0,
+        tmdbId: "",
+        path: "/.remotefs/zfang/Downloads/海贼王/One.Piece.S22E1111 - OPFansMaplesnow.1080P.mkv",
+      },
+    ],
+    fetchImpl: async (url) => {
+      searchUrls.push(url)
+      if (url.includes("/search/episodes?anime=%E6%B5%B7%E8%B4%BC%E7%8E%8B")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 12950,
+                animeTitle: "航海王(1999)【日番】from iqiyi",
+                typeDescription: "日番",
+                episodes: [
+                  { episodeId: 15452, episodeTitle: "【qiyi】 航海王 第1110集", url: "" },
+                  {
+                    episodeId: 15453,
+                    episodeTitle: "【qiyi】 航海王 第1111集 奥哈拉事件重现! 幕后黑手的野心!",
+                    url: mockIqiyiUrl,
+                  },
+                ],
+              },
+            ],
+          }),
+        }
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params.url)
+      return { ok: true, key: params.key, size: 512_000 }
+    },
+  })
+
+  const res = await host.serve("comments", { mediaId: "1004" })
+  assert.equal(res.kind, "cacheFile")
+  assert.equal(res.key, "dm:raw:rev1:ep15453")
+  assert.equal(searchUrls.length, 1)
+  assert.equal(cacheFetches.length, 1)
+})
+
+test("timeout on /comment/:id does not burn extra request on same-origin /extcomment, and normal S02E03 rejects Season 1", async () => {
+  const proto = ["https:", "", "danmu.test"].join("/")
+  const mockBiliUrl = ["https:", "", "video.test", "hp5.html"].join("/")
+  const cacheFetches = []
+
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: `${proto}/lazycat` },
+    mediaItems: [
+      { id: 10151, itemType: "Movie", title: "哈利·波特与凤凰社", productionYear: 2007 },
+      {
+        id: 2001,
+        itemType: "Episode",
+        seriesId: 2000,
+        seriesTitle: "庆余年",
+        title: "第3集",
+        seasonNumber: 2,
+        episodeNumber: 3,
+      },
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("%E5%BA%86%E4%BD%99%E5%B9%B4")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 900,
+                animeTitle: "庆余年 第1季 (2019) from tencent",
+                episodes: [
+                  { episodeId: 9001, episodeTitle: "第1集" },
+                  { episodeId: 9002, episodeTitle: "第2集" },
+                  { episodeId: 9003, episodeTitle: "第3集" },
+                ],
+              },
+            ],
+          }),
+        }
+      }
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          animes: [
+            {
+              animeId: 2215468,
+              animeTitle: "哈利·波特与凤凰社(2007)【外语电影】from bilibili",
+              typeDescription: "外语电影",
+              episodes: [{ episodeId: 13599, episodeTitle: "正片", url: mockBiliUrl }],
+            },
+          ],
+        }),
+      }
+    },
+    fetchToCacheImpl: (params) => {
+      cacheFetches.push(params.url)
+      throw new Error("context deadline exceeded")
+    },
+  })
+
+  const hpRes = await host.serve("comments", { mediaId: "10151" })
+  assert.equal(hpRes.status, 504)
+  assert.ok(cacheFetches.every((u) => u.includes("/comment/13599")), "timeout must not hit same-origin /extcomment")
+
+  const s2Res = await host.serve("comments", { mediaId: "2001" })
+  assert.equal(s2Res.status, 200)
+  assert.equal(JSON.parse(s2Res.body).count, 0)
 })
