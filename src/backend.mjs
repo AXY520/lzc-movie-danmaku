@@ -23,6 +23,12 @@ const EMPTY_RESPONSE_BODY = JSON.stringify({ count: 0, comments: [] })
 const SEARCH_CACHE_TTL_SEC = 6 * 60 * 60
 const EMPTY_MATCH_CACHE_TTL_SEC = 5 * 60
 const MIN_MATCH_SCORE = 55
+const SINGLE_SOURCE_SEARCH_TIMEOUT_MS = 30000
+const SINGLE_SOURCE_SEARCH_RETRY_TIMEOUT_MS = 18000
+const FALLBACK_AWARE_SEARCH_TIMEOUT_MS = 22000
+const FALLBACK_AWARE_SEARCH_RETRY_TIMEOUT_MS = 12000
+const FALLBACK_AWARE_COMMENT_TIMEOUT_MS = 22000
+const SINGLE_SOURCE_TEXT_COMMENT_TIMEOUT_MS = 28000
 
 function jsonResponse(payload, opts = {}) {
   const status = opts.status || 200
@@ -76,7 +82,7 @@ function remainingBudgetMs(reserveMs = 1500) {
 }
 
 function isTransientNetworkError(msg) {
-  return /tls handshake timeout|context deadline exceeded|client\.timeout|eof|connection reset|broken pipe|i\/o timeout|upstream returned http 50[234]|^http 50[234]$/i.test(
+  return /tls handshake timeout|context deadline exceeded|client\.timeout|awaiting headers|timed out|eof|connection reset|broken pipe|i\/o timeout|upstream returned http 50[234]|^http 50[234]$/i.test(
     String(msg || "")
   )
 }
@@ -174,8 +180,12 @@ async function hydrateAnimesViaBangumi(apiBase, rawAnimes, settings) {
   for (const anime of rawAnimes.slice(0, 5)) {
     const id = anime?.bangumiId ?? anime?.animeId ?? anime?.id
     if (id === undefined || id === null || id === "") continue
+    const budget = remainingBudgetMs(2500)
+    if (budget < 3000) break
     try {
-      const detail = await fetchJson(`${apiBase}/bangumi/${encodeURIComponent(String(id))}`, settings, { timeoutMs: 8000 })
+      const detail = await fetchJson(`${apiBase}/bangumi/${encodeURIComponent(String(id))}`, settings, {
+        timeoutMs: Math.min(10000, budget),
+      })
       const bangumi = detail?.bangumi || detail?.data?.bangumi || detail?.data || detail
       const episodes = Array.isArray(bangumi?.episodes) ? bangumi.episodes : []
       if (!episodes.length) continue
@@ -255,10 +265,14 @@ function buildMatchFileNames(target) {
   return out.slice(0, 2)
 }
 
-async function searchSingleV2Endpoint(serviceUrl, settings, target) {
+async function searchSingleV2Endpoint(serviceUrl, settings, target, opts = {}) {
   const apiBase = resolveApiBase(serviceUrl)
   if (!apiBase) return { candidates: [], hadUpstreamError: false }
 
+  const hasFallback = Boolean(opts.hasFallback)
+  const firstAttemptTimeoutCap = hasFallback ? FALLBACK_AWARE_SEARCH_TIMEOUT_MS : SINGLE_SOURCE_SEARCH_TIMEOUT_MS
+  const retryAttemptTimeoutCap = hasFallback ? FALLBACK_AWARE_SEARCH_RETRY_TIMEOUT_MS : SINGLE_SOURCE_SEARCH_RETRY_TIMEOUT_MS
+  const minRetryBudget = hasFallback ? 16000 : 8000
   const keywords = buildSearchKeywords(target)
   const collected = []
   let hadUpstreamError = false
@@ -271,7 +285,10 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
     let data = null
     for (let attempt = 1; attempt <= 2; attempt++) {
       const budget = remainingBudgetMs(2500)
-      const timeoutMs = attempt === 1 ? Math.min(22000, Math.max(5000, budget)) : Math.min(12000, budget)
+      const timeoutMs =
+        attempt === 1
+          ? Math.min(firstAttemptTimeoutCap, Math.max(5000, budget))
+          : Math.min(retryAttemptTimeoutCap, budget)
       if (timeoutMs < 3000) break
       try {
         data = await fetchJson(`${apiBase}/search/episodes?anime=${encodeURIComponent(keyword)}`, settings, {
@@ -285,6 +302,7 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
           apiBase,
           keyword,
           attempt,
+          timeoutMs,
           error: msg,
         })
         const status = Number(err?.status || 0)
@@ -292,10 +310,11 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
           needBangumiFallback = true
           break
         }
-        if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs(2500) >= 8000) {
+        if (attempt < 2 && isTransientNetworkError(msg) && remainingBudgetMs(2500) >= minRetryBudget) {
           continue
         }
         hadUpstreamError = true
+        break
       }
     }
     if (data !== null) {
@@ -312,22 +331,25 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target) {
     }
 
     if (needBangumiFallback && !collected.length && !hadUpstreamError) {
-      try {
-        const animeData = await fetchJson(`${apiBase}/search/anime?keyword=${encodeURIComponent(keyword)}`, settings, {
-          timeoutMs: 8000,
-        })
-        const rawAnimes = extractAnimesList(animeData)
-        if (rawAnimes.length) {
-          collected.push(...(await hydrateAnimesViaBangumi(apiBase, rawAnimes, settings)))
+      const animeBudget = remainingBudgetMs(2500)
+      if (animeBudget >= 3000) {
+        try {
+          const animeData = await fetchJson(`${apiBase}/search/anime?keyword=${encodeURIComponent(keyword)}`, settings, {
+            timeoutMs: Math.min(12000, Math.max(4000, animeBudget)),
+          })
+          const rawAnimes = extractAnimesList(animeData)
+          if (rawAnimes.length) {
+            collected.push(...(await hydrateAnimesViaBangumi(apiBase, rawAnimes, settings)))
+          }
+        } catch (err) {
+          hadUpstreamError = true
+          logWarn("danmaku search/anime failed", {
+            mediaId: target.mediaId,
+            apiBase,
+            keyword,
+            error: String(err?.message || err),
+          })
         }
-      } catch (err) {
-        hadUpstreamError = true
-        logWarn("danmaku search/anime failed", {
-          mediaId: target.mediaId,
-          apiBase,
-          keyword,
-          error: String(err?.message || err),
-        })
       }
     }
   }
@@ -499,9 +521,17 @@ async function resolveV2Candidate(settings, target, opts = {}) {
     }
   }
 
-  let { candidates, hadUpstreamError } = await searchSingleV2Endpoint(settings.serviceUrl, settings, target)
-  if (!candidates.length && isHttpUrl(settings.fallbackServiceUrl)) {
-    const fb = await searchSingleV2Endpoint(settings.fallbackServiceUrl, settings, target)
+  const primaryBase = resolveApiBase(settings.serviceUrl)
+  const fallbackBase = isHttpUrl(settings.fallbackServiceUrl) ? resolveApiBase(settings.fallbackServiceUrl) : ""
+  const hasFallback = Boolean(fallbackBase && fallbackBase !== primaryBase)
+
+  let { candidates, hadUpstreamError } = await searchSingleV2Endpoint(settings.serviceUrl, settings, target, {
+    hasFallback,
+  })
+  if (!candidates.length && hasFallback) {
+    const fb = await searchSingleV2Endpoint(settings.fallbackServiceUrl, settings, target, {
+      hasFallback: false,
+    })
     candidates = fb.candidates
     hadUpstreamError = hadUpstreamError && fb.hadUpstreamError
   }
@@ -664,7 +694,7 @@ async function fetchEpisodeComments(candidate, episode, settings) {
         const budget = remainingBudgetMs()
         if (budget < 2500) break
         const timeoutMs = hasOtherBase
-          ? Math.min(22000, Math.max(4000, Math.floor(budget * 0.6)))
+          ? Math.min(FALLBACK_AWARE_COMMENT_TIMEOUT_MS, Math.max(4000, Math.floor(budget * 0.6)))
           : Math.min(SINGLE_SOURCE_COMMENT_TIMEOUT_MS, budget)
         try {
           const cached = tryFetchLargeToCache(url, epKey, settings, timeoutMs)
@@ -699,7 +729,11 @@ async function fetchEpisodeComments(candidate, episode, settings) {
     const budget = remainingBudgetMs()
     if (budget < 2500) break
     try {
-      const text = await fetchText(url, settings, Math.min(15000, budget))
+      const textTimeoutMs = Math.min(
+        hasOtherBase ? FALLBACK_AWARE_COMMENT_TIMEOUT_MS : SINGLE_SOURCE_TEXT_COMMENT_TIMEOUT_MS,
+        budget
+      )
+      const text = await fetchText(url, settings, textTimeoutMs)
       return { payload: normalizeCommentsPayload(text), rateLimited: false }
     } catch (err) {
       const msg = String(err?.message || err)

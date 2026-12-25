@@ -93,6 +93,7 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
   return {
     cache,
     kv,
+    context: host.context,
     serve: (route, query = {}) => root.serve[route]({ method: "GET", route, query, headers: {} }),
   }
 }
@@ -573,4 +574,87 @@ test("timeout on /comment/:id does not burn extra request on same-origin /extcom
   const s2Res = await host.serve("comments", { mediaId: "2001" })
   assert.equal(s2Res.status, 200)
   assert.equal(JSON.parse(s2Res.body).count, 0)
+})
+
+test("cold search relaxes single-source timeouts to 30s/18s under 55s budget and preserves 22s primary cap with fallback", async () => {
+  const proto = ["https:", "", "danmu.test"].join("/")
+  const singleSearchTimeouts = []
+  const singleHost = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    deadlineMs: Date.now() + 55_000,
+    settings: { serviceUrl: `${proto}/lazycat` },
+    mediaItems: [{ id: 3001, itemType: "Movie", title: "流浪地球2", productionYear: 2023 }],
+    fetchImpl: async (url, init) => {
+      if (url.includes("/search/episodes")) {
+        singleSearchTimeouts.push(init?.timeoutMs)
+        if (singleSearchTimeouts.length === 1) {
+          throw new Error("context deadline exceeded (Client.Timeout exceeded while awaiting headers)")
+        }
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 801,
+                animeTitle: "流浪地球2 (2023) from tencent",
+                typeDescription: "电影",
+                episodes: [{ episodeId: 80101, episodeTitle: "正片" }],
+              },
+            ],
+          }),
+        }
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    },
+    fetchToCacheImpl: (params) => ({ ok: true, key: params.key, size: 123_456 }),
+  })
+
+  const singleRes = await singleHost.serve("comments", { mediaId: "3001" })
+  assert.equal(singleRes.kind, "cacheFile")
+  assert.deepEqual(singleSearchTimeouts, [30_000, 18_000])
+
+  const fallbackCalls = []
+  let fallbackHost = null
+  fallbackHost = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    deadlineMs: Date.now() + 55_000,
+    settings: {
+      serviceUrl: `${proto}/primary`,
+      fallbackServiceUrl: `${proto}/backup`,
+    },
+    mediaItems: [{ id: 3002, itemType: "Movie", title: "流浪地球2", productionYear: 2023 }],
+    fetchImpl: async (url, init) => {
+      fallbackCalls.push({ url, timeoutMs: init?.timeoutMs })
+      if (url.includes("/primary/api/v2/search/episodes")) {
+        // Simulate a slow primary timeout consuming most of the budget so primary retry is skipped for fallback.
+        fallbackHost.context.deadlineMs = Date.now() + 17_000
+        throw new Error("context deadline exceeded")
+      }
+      if (url.includes("/backup/api/v2/search/episodes")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 802,
+                animeTitle: "流浪地球2 (2023) from tencent",
+                typeDescription: "电影",
+                episodes: [{ episodeId: 80201, episodeTitle: "正片" }],
+              },
+            ],
+          }),
+        }
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    },
+    fetchToCacheImpl: (params) => ({ ok: true, key: params.key, size: 65_536 }),
+  })
+
+  const fbRes = await fallbackHost.serve("comments", { mediaId: "3002" })
+  assert.equal(fbRes.kind, "cacheFile")
+  assert.equal(fallbackCalls.filter((c) => c.url.includes("/primary/")).length, 1)
+  assert.equal(fallbackCalls.filter((c) => c.url.includes("/backup/")).length, 1)
+  assert.equal(fallbackCalls[0].timeoutMs, 22_000)
 })
