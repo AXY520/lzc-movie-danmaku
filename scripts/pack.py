@@ -10,9 +10,16 @@ for base in ("dist",):
         for n in sorted(names):
             files.append(os.path.relpath(os.path.join(d, n), root))
 
-backend_rel = manifest["runtime"]["backend"]
-if backend_rel not in files:
-    raise SystemExit(f"missing {backend_rel}: run `npm run build` first")
+required = [manifest["runtime"]["backend"]]
+frontend = manifest["runtime"].get("frontend") or {}
+if frontend.get("entry"):
+    required.append(frontend["entry"])
+if frontend.get("style"):
+    required.append(frontend["style"])
+
+for rel in required:
+    if rel not in files:
+        raise SystemExit(f"missing {rel}: run `npm run build` first")
 
 out = os.path.join(root, f'{manifest["id"]}-{manifest["version"]}.zip')
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import vm from "node:vm"
 import {
   cleanFileNameTitle,
@@ -657,4 +657,67 @@ test("cold search relaxes single-source timeouts to 30s/18s under 55s budget and
   assert.equal(fallbackCalls.filter((c) => c.url.includes("/primary/")).length, 1)
   assert.equal(fallbackCalls.filter((c) => c.url.includes("/backup/")).length, 1)
   assert.equal(fallbackCalls[0].timeoutMs, 22_000)
+})
+
+test("frontend entry registers complete zh/en translations matching plugin.json without injecting UI slots", async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "plugin.json"), "utf8"))
+  assert.equal(manifest.runtime?.frontend?.entry, "dist/frontend.mjs")
+  assert.equal(typeof manifest.uninstall?.dataDescription?.zh, "string")
+  assert.equal(typeof manifest.uninstall?.dataDescription?.en, "string")
+  assert.ok(manifest.uninstall.dataDescription.zh.trim().length > 0)
+  assert.ok(manifest.uninstall.dataDescription.en.trim().length > 0)
+
+  const entryPath = path.resolve(PLUGIN_DIR, manifest.runtime.frontend.entry)
+  const mod = await import(`${pathToFileURL(entryPath).href}?test=${Date.now()}`)
+  const register = mod.register ?? mod.default
+  assert.equal(typeof register, "function")
+
+  let registeredBundles = null
+  const registration = register({
+    ui: {
+      registerTranslations(bundles) {
+        registeredBundles = bundles
+        return () => {}
+      },
+    },
+  })
+
+  assert.deepEqual(registration, {})
+  assert.ok(registeredBundles && registeredBundles.zh && registeredBundles.en)
+
+  const expectedZh = {
+    "manifest.name": manifest.name,
+    "manifest.description": manifest.description,
+    "uninstall.dataDescription": manifest.uninstall.dataDescription.zh,
+  }
+  for (const setting of manifest.settings || []) {
+    expectedZh[`settings.${setting.key}.label`] = setting.label
+    if (setting.description) {
+      expectedZh[`settings.${setting.key}.description`] = setting.description
+    }
+    if (setting.placeholder) {
+      expectedZh[`settings.${setting.key}.placeholder`] = setting.placeholder
+    }
+    for (const opt of setting.options || []) {
+      expectedZh[`settings.${setting.key}.options.${opt.value}`] = opt.label
+    }
+  }
+
+  assert.deepEqual(registeredBundles.zh, expectedZh)
+  assert.deepEqual(Object.keys(registeredBundles.en).sort(), Object.keys(expectedZh).sort())
+
+  for (const [key, value] of Object.entries(registeredBundles.en)) {
+    assert.equal(typeof value, "string", `en[${key}] must be string`)
+    assert.ok(value.trim().length > 0, `en[${key}] must be non-empty`)
+  }
+  for (const placeholder of ["{title}", "{tmdbId}", "{season}", "{episode}"]) {
+    assert.ok(
+      registeredBundles.en["settings.serviceUrl.description"].includes(placeholder),
+      `en serviceUrl description must preserve ${placeholder}`
+    )
+  }
+  assert.equal(registeredBundles.en["uninstall.dataDescription"], manifest.uninstall.dataDescription.en)
+
+  // Backward-compatible with hosts without registerTranslations
+  assert.deepEqual(register({}), {})
 })
