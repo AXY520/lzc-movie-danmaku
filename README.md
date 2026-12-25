@@ -9,7 +9,7 @@
 ## 开发与构建
 
 ```bash
-npm run build   # 校验 plugin.json 并构建 dist/backend.js
+npm run build   # 校验 plugin.json 并构建 dist/backend.js 与 dist/frontend.mjs
 npm test        # 构建并运行单元测试
-npm run pack    # 打包 danmaku-2.0.2.zip
+npm run pack    # 打包 danmaku-2.0.4.zip
 ```
